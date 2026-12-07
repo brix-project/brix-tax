@@ -73,6 +73,12 @@ try {
         'paymentId' => 'P-LEGACY', 'paymentAmount' => 30, 'paymentDate' => '2026-01-07',
     ]]);
     $makeInvoice('X-0999', 25, '2024-01-01');
+    $makeInvoice('AX-4100', 100);
+    $makeInvoice('X-4100', 100);
+    $makeInvoice('X-4200', 100);
+    $makeInvoice('X_4200', 100);
+    $makeInvoice('AX-4300', 100);
+    $makeInvoice('X-4300', 100);
     $makeInvoice('IN-1007', 30, direction: 'inbound', legacyPayments: [[
         'paymentId' => 'P-INBOUND', 'paymentAmount' => -30, 'paymentDate' => '2026-01-07',
     ]]);
@@ -108,6 +114,9 @@ try {
     $add('P-FOREIGN', 90, 'Re X-USD', currency: 'USD', legacyFile: 'X-USD.pdf');
     $add('P-LEGACY', 30, 'Re X-1006', legacyFile: 'X-1006.pdf');
     $add('P-PREFIX', 100, 'Re X-10001');
+    $add('P-OVERLAP', 200, 'Re AX-4100');
+    $add('P-COLLISION', 200, 'Re X-4200');
+    $add('P-OVERLAP-SETTLED', 200, 'Re AX-4300');
     $payments->save();
     // Fremde CSV-Spalten und unveränderte Bankwerte über den Cleanup erhalten.
     $raw = fopen($paymentsPath, 'r');
@@ -135,6 +144,11 @@ try {
     checkReceivable($legacy->select(['paymentId' => 'P-LEGACY'])->invoiceFile === '', 'Legacy outbound link retained');
     checkReceivable($legacy->select(['paymentId' => 'P-INBOUND'])->invoiceFile === 'IN-1007.pdf', 'Inbound link lost');
 
+    // Auch eine bereits ausgeglichene Rechnung darf keinen zweiten Treffer verdecken.
+    $manager->commitManual('AX-4300', [[
+        'internalAccount' => 'BAD_DEBT', 'amountCents' => 10000, 'comment' => 'Test: ausgeglichene Rechnung',
+    ]], true);
+
     // Teilzahlungen, eindeutige Sammelzahlung, Überzahlung und Legacy-Neuaufbau.
     checkReceivable($manager->rebuildAutomatic() === 6, 'Unexpected automatic booking count');
     $bookings = $manager->bookings();
@@ -146,8 +160,18 @@ try {
     checkReceivable($bookings->paymentCents('P-AMBIG') === 0, 'Ambiguous payment auto-assigned');
     checkReceivable($bookings->paymentCents('P-PREFIX') === 0, 'Invoice-number prefix matched');
     checkReceivable($bookings->invoiceCents('X-1006') === 3000, 'Legacy assignment not rebuilt');
-    $open = array_column($manager->payments()->getUnassignedPayments($bookings), 'remainingCents', null);
-    checkReceivable(in_array(500, $open, true), 'Overpayment residual missing');
+    $open = [];
+    foreach ($manager->payments()->getUnassignedPayments($bookings) as $entry) {
+        $open[$entry['payment']->paymentId] = $entry['remainingCents'];
+    }
+    checkReceivable(($open['P-OVER'] ?? null) === 500, 'Overpayment residual missing');
+    foreach (['P-OVERLAP', 'P-COLLISION', 'P-OVERLAP-SETTLED'] as $id) {
+        checkReceivable($bookings->paymentCents($id) === 0, "Ambiguous payment $id auto-assigned");
+        checkReceivable(($open[$id] ?? null) === 20000, "Ambiguous payment $id residual lost");
+    }
+    foreach (['AX-4100', 'X-4100', 'X-4200', 'X_4200', 'X-4300'] as $number) {
+        checkReceivable($bookings->invoiceCents($number) === 0, "Ambiguous reference settled $number");
+    }
 
     // Vorschau und Bestätigung: kein Schreibzugriff bei Preview.
     $manual = [['paymentId' => 'P-MANUAL', 'amountCents' => 3000]];
@@ -181,13 +205,13 @@ try {
     checkReceivable($balance['remainingCents'] === 1000, 'Refund did not reopen invoice');
     checkReceivable($manager->balance($manager->document('X-1000'), $bookings)['status'] === 'settled', 'Rounding did not settle invoice');
     $manualRows = array_filter($bookings->getData(), fn ($row) => $row->origin === BookingEntity::MANUAL);
-    checkReceivable(count($manualRows) === 4, 'Manual entries lost during rebuild');
+    checkReceivable(count($manualRows) === 5, 'Manual entries lost during rebuild');
 
     // Offene Ausgangsrechnungen aller Jahre, keine bezahlten oder fremden Belege.
     $list = new InboundPaymentsManager($docs, $manager);
     $openInvoices = array_column($list->getOpenInvoices(), 'Invoice Id');
     sort($openInvoices);
-    checkReceivable($openInvoices === ['X-0999', 'X-1004', 'X-1005'], 'Unexpected open invoice export scope');
+    checkReceivable($openInvoices === ['AX-4100', 'X-0999', 'X-1004', 'X-1005', 'X-4100', 'X-4200', 'X-4300', 'X_4200'], 'Unexpected open invoice export scope');
 
     // Toolset-Suche ohne Provider-Call; AND/OR und offene Teilzahlungen.
     $tools = new BookingToolSet($manager, 'X-1004');

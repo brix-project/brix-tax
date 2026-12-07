@@ -98,21 +98,21 @@ final class ReceivableBookingsManager
         return strtoupper(preg_replace('/[\s\-_.\/]/', '', $value));
     }
 
-    private function matchesReference(string $reference, string $needle): bool
+    /** @return list<int> Startpositionen im normalisierten Verwendungszweck. */
+    private function referenceOffsets(string $reference, string $needle): array
     {
-        if ($needle === '') {
-            return false;
-        }
         // X-1234 darf nicht auf die längere Nummer X-12345 matchen.
         $before = ctype_digit($needle[0]) ? '(?<![0-9])' : '';
         $after = ctype_digit($needle[strlen($needle) - 1]) ? '(?![0-9])' : '';
-        return preg_match('/' . $before . preg_quote($needle, '/') . $after . '/', $reference) === 1;
+        // Der Lookahead findet auch überlappende Vorkommen.
+        preg_match_all('/(?=' . $before . preg_quote($needle, '/') . $after . ')/', $reference, $hits, PREG_OFFSET_CAPTURE);
+        return array_column($hits[0], 1);
     }
 
     /**
      * Automatik neu aufbauen; manuelle Zuordnungen bleiben erhalten.
      * Eindeutige Referenzen und vollständig abdeckbare Sammelzahlungen buchen.
-     * Mehrdeutige Teil-Sammelzahlungen bleiben zur manuellen Bearbeitung offen.
+     * Mehrdeutige Referenzen und nicht abdeckbare Sammelzahlungen bleiben offen.
      */
     public function rebuildAutomatic(): int
     {
@@ -132,21 +132,37 @@ final class ReceivableBookingsManager
                 $payment = $entry['payment'];
                 $remaining = $entry['remainingCents'];
                 $matches = [];
+                $referenceOwners = [];
                 $reference = $this->normalizedReference($payment->references);
                 $date = strtotime($payment->date);
                 if ($date === false || $payment->paymentId === null || $payment->paymentId === '') {
                     continue;
                 }
-                // Ein Treffer muss eine noch offene Rechnung gleicher Zahlungsrichtung sein.
                 foreach ($documents as $meta) {
                     $number = (string) $meta->invoiceNumber;
                     $needle = $this->normalizedReference($number);
                     $invoiceDate = strtotime($meta->invoiceDate);
                     if (strlen(trim($number)) < 4 || $needle === ''
-                        || !$this->matchesReference($reference, $needle)
                         || $invoiceDate === false || $invoiceDate > $date) {
                         continue;
                     }
+                    $offsets = $this->referenceOffsets($reference, $needle);
+                    if ($offsets === []) {
+                        continue;
+                    }
+                    // Derselbe Teil des Verwendungszwecks darf nicht für zwei Rechnungen gelten,
+                    // auch wenn eine davon bereits ausgeglichen ist.
+                    $length = strlen($needle);
+                    foreach ($offsets as $start) {
+                        $end = $start + $length;
+                        for ($offset = $start; $offset < $end; ++$offset) {
+                            if (isset($referenceOwners[$offset]) && $referenceOwners[$offset] !== $number) {
+                                continue 4; // Zahlung unverändert zur manuellen Zuordnung lassen.
+                            }
+                            $referenceOwners[$offset] = $number;
+                        }
+                    }
+                    // Nur offene Rechnungen passender Zahlungsrichtung automatisch buchen.
                     $open = BookingsTable::cents($meta->invoiceTotal) - $bookings->invoiceCents($number);
                     if (($remaining > 0 && $open > 0 && $meta->invoiceTotal > 0)
                         || ($remaining < 0 && $open < 0 && $meta->invoiceTotal < 0)) {
