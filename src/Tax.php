@@ -7,7 +7,11 @@ use Brix\Tax\Analytics\AccountOverview;
 use Brix\Tax\Analytics\BwaGenerator;
 use Brix\Tax\Analytics\TaxOverview;
 use Brix\Tax\Analytics\UstWertblatt;
+use Brix\Tax\Manager\BookingConsole;
 use Brix\Tax\Manager\DocumentsManager;
+use Brix\Tax\Manager\ReceivableBookingsManager;
+use Brix\Tax\Manager\ReceivableUpgrade;
+use Brix\Tax\Tables\Bookings\BookingsTable;
 use Brix\Tax\Manager\InboundPaymentsManager;
 use Brix\Tax\Manager\JournalManager;
 use Brix\Tax\Manager\ScanManager;
@@ -26,7 +30,7 @@ class Tax extends AbstractBrixCommand
 
     public T_TaxConfig $config;
 
-    public PhoreDirectory $documentsDir;
+    public PhoreDirectory $scanDir;
 
     public AccountsSuppliersTable $accountsSuppliersTable;
 
@@ -55,7 +59,7 @@ class Tax extends AbstractBrixCommand
     }
 
 
-    public function update_journal(string $year = null) {
+    public function update_journal(?string $year = null) {
         if ($year === null) {
             $year = date("Y");
         }
@@ -72,7 +76,7 @@ class Tax extends AbstractBrixCommand
 
     }
 
-    public function analytics (int $year = null) {
+    public function analytics (?int $year = null) {
         if ($year === null) {
             $year = date("Y");
         }
@@ -87,7 +91,7 @@ class Tax extends AbstractBrixCommand
         Out::Table($analytics->process($journalManager, $year));
 
     }
-    public function bwa(int $year = null) {
+    public function bwa(?int $year = null) {
         if ($year === null) {
             $year = (int)date("Y");
         }
@@ -117,7 +121,7 @@ class Tax extends AbstractBrixCommand
         Out::Table($rows);
     }
 
-    public function account_overview (int $year = null) {
+    public function account_overview (?int $year = null) {
         if ($year === null) {
             $year = date("Y");
         }
@@ -158,35 +162,129 @@ class Tax extends AbstractBrixCommand
     }
     
     
-    public function payment_list(string $direction = "outbound", string $year = null) {
-        if ($year === null) {
-            $year = date("Y");
+    private function receivables(): ReceivableBookingsManager
+    {
+        return new ReceivableBookingsManager(
+            $this->scanDir,
+            (string) $this->brixEnv->rootDir->withFileName('payments.csv'),
+            (string) $this->brixEnv->rootDir->withFileName(BookingsTable::FILE_NAME),
+        );
+    }
+
+    /** Alte Ausgangsrechnungszuordnungen entfernen; danach bookings_scan ausführen. */
+    public function upgrade(): void
+    {
+        $upgrade = new ReceivableUpgrade(
+            $this->scanDir,
+            (string) $this->brixEnv->rootDir->withFileName('payments.csv'),
+            $this->config->my_vat_id,
+        );
+        $result = $upgrade->run();
+        Out::TextSuccess(sprintf(
+            'Upgrade: %d Belegdateien, %d alte Zahlungszuordnungen bereinigt.',
+            $result['documents'], $result['payments'],
+        ));
+        if ($result['unresolved'] > 0) {
+            Out::TextWarning(sprintf('%d legacy payment links could not be classified; left unchanged.', $result['unresolved']));
         }
-        $inboundPaymentsManager = new InboundPaymentsManager($this->scanDir);
-        Out::Table($list = $inboundPaymentsManager->getList($direction, $year));
+    }
+
+    /** Automatische EUR-Ausgangsrechnungszuordnungen ohne erneuten Belegscan aufbauen. */
+    public function bookings_scan(): void
+    {
+        $count = $this->receivables()->rebuildAutomatic();
+        Out::TextSuccess("Rebuilt $count automatic outbound bookings.");
+    }
+
+    /** AI-gestützte manuelle Zuordnung mit expliziter Terminal-Freigabe. */
+    public function autobuchung(string $invoiceNumber): void
+    {
+        (new BookingConsole($this->receivables()))->run($invoiceNumber);
+    }
+
+    public function unassigned_payments(): void
+    {
+        $manager = $this->receivables();
+        $rows = [];
+        foreach ($manager->payments()->getUnassignedPayments($manager->bookings()) as $entry) {
+            $payment = $entry['payment'];
+            $rows[] = [
+                'Payment Id' => $payment->paymentId,
+                'Date' => $payment->date,
+                'Partner' => $payment->partnerName,
+                'References' => $payment->references,
+                'Amount' => $payment->amount,
+                'Assigned' => $entry['assignedCents'] / 100,
+                'Open' => $entry['remainingCents'] / 100,
+            ];
+        }
+        if ($rows === []) {
+            Out::TextInfo('No unassigned EUR payments.');
+            return;
+        }
+        Out::Table($rows);
+    }
+
+    /** Exportiert ausschließlich offene Ausgangsrechnungen aller Jahre. */
+    public function export_open_invoices(): void
+    {
+        $manager = new InboundPaymentsManager($this->scanDir, $this->receivables());
+        $rows = $manager->getOpenInvoices();
+        $exportDir = $this->brixEnv->rootDir
+            ->withRelativePath($this->config->export_dir)->assertDirectory(true);
+        $file = $exportDir->withFileName('open_invoices.csv');
+        $file->set_csv($rows, [
+            'Invoice Id', 'Recipient', 'Invoice Date', 'Due Date', 'Invoice Amount',
+            'Amount Paid', 'Internal Amount', 'Amount Settled', 'Open', 'Days Overdue',
+        ]);
+        Out::TextSuccess(sprintf('Exported %d open invoices to %s', count($rows), $file));
+    }
+
+    public function payment_list(string $direction = 'outbound', ?string $year = null): void
+    {
+        $year ??= date('Y');
+        $manager = new InboundPaymentsManager($this->scanDir, $this->receivables());
+        $list = $manager->getList($direction, $year);
+        if ($list === []) {
+            Out::TextInfo("No $direction invoices for $year.");
+            return;
+        }
+        Out::Table($list);
         $outByMonth = [];
         foreach ($list as $item) {
-            $month = date("Y-m", strtotime($item["Invoice Date"]));
-            if ( ! isset($outByMonth[$month])) {
+            $month = date('Y-m', strtotime($item['Invoice Date']));
+            if (!isset($outByMonth[$month])) {
                 $outByMonth[$month] = [
-                    "Month" => $month,
-                    "Invoices" => 0,
-                    "Amount" => 0,
-                    "Paid" => 0,
-                    "Open" => 0
+                    'Month' => $month, 'Invoices' => 0, 'Amount' => 0,
+                    'Paid' => 0, 'Open' => 0,
                 ];
+                if ($direction === 'outbound') {
+                    $outByMonth[$month]['Internal'] = 0;
+                    $outByMonth[$month]['Settled'] = 0;
+                }
             }
-            $outByMonth[$month]["Invoices"]++;
-            $outByMonth[$month]["Amount"] += $item["Invoice Amount"];
-            $outByMonth[$month]["Paid"] += $item["Amount Paid"];
-            $outByMonth[$month]["Open"] += $item["Invoice Amount"] - $item["Amount Paid"];
-            
+            $row = &$outByMonth[$month];
+            ++$row['Invoices'];
+            $row['Amount'] += BookingsTable::cents($item['Invoice Amount']);
+            $row['Paid'] += BookingsTable::cents($item['Amount Paid']);
+            $row['Open'] += BookingsTable::cents(
+                $item['Open'] ?? ($item['Invoice Amount'] - $item['Amount Paid']),
+            );
+            if ($direction === 'outbound') {
+                $row['Internal'] += BookingsTable::cents($item['Internal Amount']);
+                $row['Settled'] += BookingsTable::cents($item['Amount Settled']);
+            }
+            unset($row);
         }
-        
-        // Sort by Month
         ksort($outByMonth);
-        
+        foreach ($outByMonth as &$row) {
+            foreach (['Amount', 'Paid', 'Open', 'Internal', 'Settled'] as $column) {
+                if (isset($row[$column])) {
+                    $row[$column] /= 100;
+                }
+            }
+        }
+        unset($row);
         Out::Table($outByMonth);
     }
-    
 }

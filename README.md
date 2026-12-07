@@ -2,5 +2,150 @@
 
 ## Installation
 
-Requries `pdftotext` to be installed on the system. (Package: `poppler-utils`)
+Requires PHP 8.5, the PHP readline extension and `pdftotext` (`poppler-utils`).
 
+
+## Zahlungszuordnung für Ausgangsrechnungen
+
+Die CSV-Datei `buchung_ausgangsrechnungen.csv` im Brix-Projektverzeichnis
+ist die einzige Quelle für den Zahlungsstatus von EUR-Ausgangsrechnungen.
+Rechnungsnummern sind innerhalb dieses Scopes eindeutig. Eingangsrechnungen
+und ihre bisherigen Zuordnungen bleiben unverändert.
+
+### Einmaliges Upgrade
+
+Vor dem ersten neuen Scan eine Sicherung der Beleg-YAMLs und
+`payments.csv` erstellen. Keine anderen Scan- oder Buchungsprozesse
+parallel ausführen.
+
+```bash
+brix tax upgrade
+brix tax bookings_scan
+```
+
+`upgrade` entfernt die alten `payments`-Einträge aus EUR-Ausgangsrechnungen
+aller Jahre und leert die zugehörigen Legacy-Felder `invoiceFile` und
+`invoiceDiff` in `payments.csv`. Nicht eindeutig zuordenbare Alt-Links
+werden gemeldet und nicht gelöscht. Eingangsrechnungen, Fremdwährungsbelege,
+Banktransaktionen und andere CSV-Spalten bleiben erhalten. Keine alte
+Zuordnung wird in die neue Buchungstabelle migriert.
+
+`bookings_scan` berechnet automatische Buchungen aus den vorhandenen Belegen
+und Bankdaten neu. Bei gleicher Datenlage entstehen dieselben Zuordnungen;
+uneindeutige oder nicht mehr vollständig zuordenbare Zahlungen bleiben offen.
+Auch `brix tax scan` führt die Automatik nach dem Belegscan aus.
+
+### Offene Beträge und Export
+
+```bash
+brix tax payment_list outbound 2026
+brix tax unassigned_payments
+brix tax export_open_invoices
+```
+
+Die Beleganzeige zeigt Bankzahlungen (`Amount Paid`), interne Buchungen
+(`Internal Amount`), den gesamten Ausgleich (`Amount Settled`) und
+den offenen Betrag (`Open`). Alle Werte werden aus den aktuellen Buchungen
+berechnet, nicht im Beleg gespeichert.
+
+`unassigned_payments` zeigt vollständig oder teilweise unzugeordnete
+EUR-Zahlungen mit Originalbetrag, gebuchtem Betrag und Restbetrag.
+Überzahlungen bleiben als verfügbarer Zahlungsrest erhalten.
+
+`export_open_invoices` schreibt `open_invoices.csv` in das konfigurierte
+Exportverzeichnis (`tax.export_dir`). Enthalten sind ausschließlich
+Ausgangsrechnungen mit positivem offenem Restbetrag, auch aus Vorjahren
+und vor Fälligkeit. Vollständig ausgeglichene Rechnungen, Überzahlungen,
+Gutschriften und Fremdwährungsbelege fehlen. Bei leerem Ergebnis enthält
+die CSV weiterhin die Spaltenüberschriften.
+
+### AI-gestützte manuelle Buchung
+
+```bash
+brix tax autobuchung X-12345
+```
+
+Die Konsole nutzt Phore AI Harness (`phore/ai-harness:dev-main`).
+Der OpenAI-Key wird wie bei der Harness üblich aus `OPENAI_API_KEY`
+oder dem Keystore (`/var/run/secrets/open_ai`) geladen.
+Belegdaten und die angefragten Zahlungsinformationen werden an den
+konfigurierten AI-Provider übermittelt. Nur bei entsprechender
+Datenfreigabe verwenden.
+
+Die AI sucht nach Rechnungsnummer, Empfänger, Datum, Betrag und
+Zahlungstext; mehrere PCRE-Ausdrücke können per AND/OR kombiniert werden.
+Die Suche kann auf offene Zahlungen einschließlich Teilzuordnungen
+beschränkt werden. Die AI zeigt einen Vorschlag oder meldet, dass
+keine belastbare Zuordnung gefunden wurde.
+
+Im interaktiven Terminal:
+
+- `Suche auch im Vormonat nach /Musterfirma/i` — Vorschlag neu erstellen.
+- `Ordne 39,98 EUR der Zahlung P-ABCDE-2026 zu` — Vorschlag ändern.
+- `Buche die verbleibenden 2 Cent auf ROUNDING, Grund: Rundungsdifferenz`
+  — interne Differenzbuchung vorschlagen.
+- `/bad-debt Buche den offenen Rest als Forderungsausfall, Grund: uneinbringlich`
+  — Forderungsausfall ausdrücklich für diesen Vorschlag erlauben.
+- Leere Eingabe (Enter) — den vollständigen angezeigten, validierten
+  Vorschlag speichern. Ohne gültigen Vorschlag wird nichts geschrieben.
+- `/abort` oder EOF (Ctrl-D) — abbrechen, ohne zu speichern.
+
+Für jede weitere Revision mit Forderungsausfall muss `/bad-debt` erneut
+angegeben werden. Die AI hat keine Schreib-Tools; nur die bestätigende
+Terminal-Eingabe speichert. Vor Speicherung werden Beträge und verfügbare
+Zahlungsreste gegen den aktuellen Stand erneut geprüft.
+
+### Buchungstabelle
+
+| Spalte | Bedeutung |
+| --- | --- |
+| bookingId | Eindeutige ID der Buchungszeile (nicht des Belegs) |
+| invoiceNumber | Rechnungsnummer der Ausgangsrechnung |
+| paymentId | ID einer Banktransaktion; leer bei internem Konto |
+| internalAccount | `ROUNDING` oder `BAD_DEBT`; leer bei Banktransaktion |
+| amountCents | Vorzeichenbehafteter Integerbetrag in EUR-Cent |
+| bookingDate | Zahlungsdatum bzw. Datum der internen Buchung |
+| origin | `automatic` oder `manual` |
+| comment | Begründung; bei internen Buchungen Pflicht |
+
+Beispiel: Rechnung X-12345 über 100 EUR, Bankzahlungen über 60 EUR und
+39,98 EUR, Differenzbuchung über 2 Cent:
+
+```csv
+bookingId,invoiceNumber,paymentId,internalAccount,amountCents,bookingDate,origin,comment
+M-1,X-12345,P-ABCDE-2026,,6000,2026-07-01,manual,
+M-2,X-12345,P-FGHIJ-2026,,3998,2026-07-05,manual,
+M-3,X-12345,,ROUNDING,2,2026-07-05,manual,Rundungsdifferenz
+```
+
+Mehrere Zeilen können dieselbe Rechnung oder dieselbe Zahlung referenzieren.
+Rückzahlungen werden mit negativem Betrag gebucht. Die Automatik verteilt
+eindeutig referenzierte Sammelzahlungen, wenn die offenen Rechnungen
+vollständig abgedeckt werden können. Mehrdeutige Teil-Sammelzahlungen werden
+nicht geraten. `BAD_DEBT` und `ROUNDING` werden nicht automatisch gebucht.
+
+Bei jedem neuen automatischen Lauf werden nur `automatic`-Zeilen neu
+aufgebaut. `manual`-Zeilen bleiben erhalten. Die vollständige CSV wird
+erst nach erfolgreichem Aufbau im Speicher atomar ersetzt.
+
+Falsche manuelle Zuordnungen können bei gestoppten Buchungsprozessen direkt
+in der CSV korrigiert oder entfernt werden. Eine korrigierte automatische
+Zuordnung muss als `manual` markiert sein, wenn sie den nächsten Scan
+überdauern soll. Keine Währungsumrechnung, Storno- oder steuerliche
+Sonderbehandlung; die Tabelle dient der Zahlungszuordnung und ersetzt
+kein Buchhaltungsjournal.
+
+Die spätere Eingangsrechnungs-Tabelle `buchung_eingangsrechnungen.csv`
+ist nicht Bestandteil dieser Implementierung.
+
+## Tests
+
+Mit installierten Composer-Abhängigkeiten unter PHP 8.5:
+
+```bash
+php -d zend.assertions=1 tests/Manager/DocumentsManagerTest.php
+php tests/Manager/ReceivableBookingsTest.php
+```
+
+Die Tests verwenden temporäre Beleg- und Zahlungsdateien; sie benötigen
+keinen AI-Provider-Call und verändern keine produktiven Buchungsdaten.

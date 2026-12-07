@@ -1,15 +1,17 @@
 # Kickstart container config file - see https://nfra.infracamp.org
 # Run kickstart.sh to start a development-container for this project
 version: 1
-from: "ghcr.io/nfra-project/kickstart-flavor-php:8.1"
+from: "ghcr.io/nfra-project/kickstart-flavor-php:unstable"
 
-packages: [php8.1-curl, php8.1-http, php8.1-raphf, php8.1-xml]
+packages: [php8.5-curl, php8.5-http, php8.5-raphf, php8.5-xml, php8.5-yaml, php8.5-readline]
 
 command:
   build:
+    - "php -r 'exit(PHP_MAJOR_VERSION === 8 && PHP_MINOR_VERSION === 5 ? 0 : 1);'"
     - "composer update"
   init:
   test:
+    - "php -r 'exit(PHP_MAJOR_VERSION === 8 && PHP_MINOR_VERSION === 5 ? 0 : 1);'"
     - "ptest"
   run:
 

@@ -18,7 +18,7 @@ class CSVEntityTable
      * @param class-string<T> $classString
      * @param string|null $filePath
      */
-    public function __construct(string $classString, string $filePath=null)
+    public function __construct(string $classString, ?string $filePath = null)
     {
         $this->classString = $classString;
         $this->filePath = $filePath;
@@ -43,7 +43,7 @@ class CSVEntityTable
         }
     }
 
-    public function load(string $filePath=null): void
+    public function load(?string $filePath = null): void
     {
         if ($filePath !== null) {
             $this->filePath = $filePath;
@@ -54,11 +54,11 @@ class CSVEntityTable
 
         $handle = fopen($this->filePath, 'r');
         if ($handle === false) {
-            throw new Exception("Konnte die Datei nicht öffnen: {$this->filePath}");
+            throw new \RuntimeException("Konnte die Datei nicht öffnen: {$this->filePath}");
         }
 
         // Lese die erste Zeile als Header, um die Spaltenreihenfolge zu bestimmen
-        $header = fgetcsv($handle);
+        $header = fgetcsv($handle, escape: "\\");
         if ($header === false) {
             fclose($handle);
             return;
@@ -66,7 +66,7 @@ class CSVEntityTable
 
         $this->columnOrder = $header;
 
-        while (($row = fgetcsv($handle)) !== false) {
+        while (($row = fgetcsv($handle, escape: "\\")) !== false) {
 
             if (count($row) === 1 && $row[0] === null) {
                 continue; // Skip empty rows
@@ -134,43 +134,89 @@ class CSVEntityTable
 
     public function save(): void
     {
-        $handle = fopen($this->filePath, 'w');
-        if ($handle === false) {
-            throw new \Exception("Konnte die Datei nicht zum Schreiben öffnen: {$this->filePath}");
+        if ($this->filePath === null) {
+            throw new \LogicException('Cannot save CSV table without a file path');
         }
-        
-        echo "writing $this->filePath\n";
-        // Schreibe Header
-        if (!empty($this->columnOrder)) {
-            $header = $this->columnOrder;
-        } else {
-            $header = $this->columns;
-        }
-        // Prüfe, ob alle Werte in $this->columns im Header existieren - falls nicht, füge sie hinzu
+        $header = $this->columnOrder ?: $this->columns;
         foreach ($this->columns as $column) {
-            if (!in_array($column, $header)) {
+            if (!in_array($column, $header, true)) {
                 $header[] = $column;
             }
         }
+        $rows = (function () use ($header): \Generator {
+            foreach ($this->data as $object) {
+                $row = [];
+                foreach ($header as $column) {
+                    $row[] = property_exists($object, $column)
+                        ? $this->serializeValue($object->$column) : null;
+                }
+                yield $row;
+            }
+        })();
+        self::writeRowsAtomic($this->filePath, $header, $rows);
+        echo "writing $this->filePath\n";
+    }
 
-        
-        fputcsv($handle, $header);
-
-        foreach ($this->data as $object) {
-            $row = [];
-            foreach ($header as $column) {
-                if (property_exists($object, $column)) {
-                    $value = $object->$column;
-                    $value = $this->serializeValue($value);
-                    $row[] = $value;
-                } else {
-                    $row[] = null;
+    /**
+     * Schreibt eine vollständige CSV und ersetzt das Original erst bei Erfolg.
+     * Raw CSV rows erlauben auch einen Upgrade-Cleanup ohne Verlust fremder Spalten.
+     *
+     * @param list<string> $header
+     * @param iterable<array> $rows
+     * @example CSVEntityTable::writeRowsAtomic($path, ['id'], [['A']]);
+     * @see self::save()
+     * @throws \RuntimeException Bei Schreib-, Flush- oder Rename-Fehlern.
+     */
+    public static function writeRowsAtomic(string $path, array $header, iterable $rows): void
+    {
+        $directory = dirname($path);
+        if (!is_dir($directory)) {
+            throw new \RuntimeException("CSV directory does not exist: $directory");
+        }
+        // Temporäre Datei im selben Verzeichnis: Rename bleibt atomar.
+        $tempPath = tempnam($directory, '.csv-');
+        if ($tempPath === false) {
+            throw new \RuntimeException("Cannot create temporary CSV for $path");
+        }
+        $handle = null;
+        try {
+            if (realpath(dirname($tempPath)) !== realpath($directory)) {
+                throw new \RuntimeException("Temporary CSV is not on the target filesystem: $path");
+            }
+            $handle = fopen($tempPath, 'w');
+            if ($handle === false) {
+                throw new \RuntimeException("Cannot open temporary CSV for $path");
+            }
+            if (fputcsv($handle, $header, escape: "\\") === false) {
+                throw new \RuntimeException("Cannot write CSV header for $path");
+            }
+            foreach ($rows as $row) {
+                if (fputcsv($handle, $row, escape: "\\") === false) {
+                    throw new \RuntimeException("Cannot write CSV row for $path");
                 }
             }
-            fputcsv($handle, $row);
+            if (!fflush($handle) || !fsync($handle)) {
+                throw new \RuntimeException("Cannot flush CSV for $path");
+            }
+            fclose($handle);
+            $handle = null;
+            if (is_file($path)) {
+                $permissions = fileperms($path);
+                if ($permissions === false || !chmod($tempPath, $permissions & 0777)) {
+                    throw new \RuntimeException("Cannot preserve CSV permissions for $path");
+                }
+            }
+            if (!rename($tempPath, $path)) {
+                throw new \RuntimeException("Cannot replace CSV $path");
+            }
+        } finally {
+            if (is_resource($handle)) {
+                fclose($handle);
+            }
+            if (is_file($tempPath)) {
+                unlink($tempPath);
+            }
         }
-
-        fclose($handle);
     }
 
     /**

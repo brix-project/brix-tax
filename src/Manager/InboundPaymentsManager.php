@@ -7,42 +7,99 @@ use Phore\FileSystem\PhoreDirectory;
 
 class InboundPaymentsManager
 {
-
-    public function __construct(private PhoreDirectory $documentDir)
-    {
-        // This is a constructor
+    public function __construct(
+        private PhoreDirectory $documentDir,
+        private ?ReceivableBookingsManager $receivables = null,
+    ) {
     }
-    
-    
-    
-    public function getList(string $direction = "outbound", string $year= null) : array
+
+    /**
+     * Ausgangsrechnungen live aus der Buchungstabelle; Eingangsrechnungen
+     * weiterhin aus ihren bestehenden Metadaten.
+     */
+    public function getList(string $direction = "outbound", ?string $year = null, bool $onlyOpen = false): array
     {
+        if ($direction === 'outbound') {
+            if ($this->receivables === null) {
+                throw new \LogicException('Outbound payment list requires ReceivableBookingsManager');
+            }
+            $documents = $this->receivables->documents();
+            $bookings = $this->receivables->bookings();
+        } else {
+            $documents = $this->legacyDocuments($direction);
+            $bookings = null;
+        }
         $full = [];
-        foreach ($this->documentDir->genWalk("*.tax.yml", true) as $docs) {
-            $data = $docs->get_yaml(T_TaxMeta::class);
-            /* @var $data T_TaxMeta */
-            if ($data->direction !== $direction)
+        foreach ($documents as $data) {
+            if ($year !== null && date('Y', strtotime($data->invoiceDate)) !== $year) {
                 continue;
-            if ($year !== null && date("Y", strtotime($data->invoiceDate)) !== $year)
-                continue;
-            $ret["Invoice Id"] = $data->invoiceNumber;
-            $ret["Recipient"] = $data->recipientName;
-            $ret["Sender"] = $data->senderName;
-            $ret["Invoice Date"] = $data->invoiceDate;
-            $ret["Due Date"] = $data->invoiceDueDate;
-            $ret["Invoice Amount"] = $data->invoiceTotal;
-            $ret["Amount Paid"] = 0;
-            $ret["Payment Date"] = "";
-            foreach ($data->payments as $payment) {
-                $ret["Amount Paid"] += $payment->paymentAmount;
-                $ret["Payment Date"] = $payment->paymentDate;
+            }
+            $ret = [
+                'Invoice Id' => $data->invoiceNumber,
+                'Recipient' => $data->recipientName,
+                'Sender' => $data->senderName,
+                'Invoice Date' => $data->invoiceDate,
+                'Due Date' => $data->invoiceDueDate,
+                'Invoice Amount' => $data->invoiceTotal,
+                'Amount Paid' => 0,
+                'Payment Date' => '',
+            ];
+            if ($direction === 'outbound') {
+                $balance = $this->receivables->balance($data, $bookings);
+                if ($onlyOpen && ($balance['remainingCents'] <= 0 || $balance['totalCents'] <= 0
+                    || strtolower((string) $data->type) === 'credit note')) {
+                    continue;
+                }
+                $ret['Amount Paid'] = $balance['bankCents'] / 100;
+                $ret['Payment Date'] = $balance['lastPaymentDate'];
+                $ret['Internal Amount'] = $balance['internalCents'] / 100;
+                $ret['Amount Settled'] = $balance['settledCents'] / 100;
+                $ret['Open'] = $balance['remainingCents'] / 100;
+                $ret['Status'] = $balance['status'];
+            } else {
+                foreach ($data->payments as $payment) {
+                    $ret['Amount Paid'] += $payment->paymentAmount;
+                    $ret['Payment Date'] = $payment->paymentDate;
+                }
             }
             $full[] = $ret;
         }
-        usort($full, fn($a, $b) => strtotime($a["Due Date"]) <=> strtotime($b["Due Date"]));
-        
-        
+        usort($full, fn ($a, $b) => strtotime((string) $a['Due Date']) <=> strtotime((string) $b['Due Date']));
         return $full;
     }
-    
+
+    /** Alle offenen EUR-Ausgangsrechnungen ohne Jahres- oder Fälligkeitsfilter. */
+    public function getOpenInvoices(): array
+    {
+        $rows = [];
+        $today = new \DateTimeImmutable('today');
+        foreach ($this->getList('outbound', onlyOpen: true) as $row) {
+            $due = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $row['Due Date']);
+            $overdue = $due !== false && $due->format('Y-m-d') === $row['Due Date']
+                ? max(0, (int) $due->diff($today)->format('%r%a')) : '';
+            $rows[] = [
+                'Invoice Id' => $row['Invoice Id'],
+                'Recipient' => $row['Recipient'],
+                'Invoice Date' => $row['Invoice Date'],
+                'Due Date' => $row['Due Date'],
+                'Invoice Amount' => $row['Invoice Amount'],
+                'Amount Paid' => $row['Amount Paid'],
+                'Internal Amount' => $row['Internal Amount'],
+                'Amount Settled' => $row['Amount Settled'],
+                'Open' => $row['Open'],
+                'Days Overdue' => $overdue,
+            ];
+        }
+        return $rows;
+    }
+
+    private function legacyDocuments(string $direction): \Generator
+    {
+        foreach ($this->documentDir->genWalk('*.tax.yml', true) as $docs) {
+            $data = $docs->get_yaml(T_TaxMeta::class);
+            if ($data->direction === $direction) {
+                yield $data;
+            }
+        }
+    }
 }

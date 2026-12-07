@@ -4,6 +4,7 @@ namespace Brix\Tax\Manager;
 use Brix\Core\Type\BrixEnv;
 use Brix\Tax\Tables\AccountsSuppliers\AccountsSuppliersEntity;
 use Brix\Tax\Tables\AccountsSuppliers\AccountsSuppliersTable;
+use Brix\Tax\Tables\Bookings\BookingsTable;
 use Brix\Tax\Tables\Payments\PaymentsEntity;
 use Brix\Tax\Tables\Payments\PaymentsTable;
 use Brix\Tax\Type\T_TaxConfig;
@@ -25,6 +26,8 @@ class DocumentsManager
     private DocfusionClient $docfusionClient;
     private T_TaxConfig $config;
     private PaymentsTable $paymentsTable;
+    private ReceivableBookingsManager $receivables;
+    private ?BookingsTable $outboundBookings = null;
 
     public function __construct(
         private BrixEnv $brixEnv,
@@ -36,6 +39,11 @@ class DocumentsManager
         $this->docfusionClient = new DocfusionClient(KeyStore::Get()->getAccessKey("docfusion_subscription"), KeyStore::Get()->getAccessKey("docfusion"));
         $this->documentsDir = $this->brixEnv->rootDir->withRelativePath($this->config->documents_dir)->assertDirectory(true);
         $this->paymentsTable = new PaymentsTable(PaymentsEntity::class, $this->brixEnv->rootDir->withFileName("payments.csv")->touch());
+        $this->receivables = new ReceivableBookingsManager(
+            $this->documentsDir,
+            (string) $this->brixEnv->rootDir->withFileName('payments.csv'),
+            (string) $this->brixEnv->rootDir->withFileName(BookingsTable::FILE_NAME),
+        );
     }
 
 
@@ -58,8 +66,14 @@ class DocumentsManager
 
 
     private function connectPayments(T_TaxMeta $meta) : T_TaxMeta{
+        if ($meta->direction !== 'inbound') {
+            return $meta;
+        }
         foreach ($this->paymentsTable->getGenerator() as $curPayment) {
             /* @var $curPayment PaymentsEntity */
+            if (($this->outboundBookings?->paymentCents((string) $curPayment->paymentId) ?? 0) !== 0) {
+                continue;
+            }
             if ($curPayment->date < $meta->invoiceDate) {
                 continue;
             }
@@ -108,12 +122,6 @@ class DocumentsManager
         $yamlFile = phore_file($yamlFile);
 
 
-        if ($resetConnections) {
-            $data = $yamlFile->get_yaml();
-            $data["payments"] = [];
-            $yamlFile->set_yaml($data);
-
-        }
         $data = $yamlFile->get_yaml(T_TaxMeta::class);
         // Determine direction
         if ($this->config->my_vat_id === $data->senderVatNumber) {
@@ -121,8 +129,9 @@ class DocumentsManager
         } else {
             $data->direction = "inbound";
         }
-        $yamlFile->set_yaml((array)$data);
-
+        if ($resetConnections && $data->direction === 'inbound') {
+            $data->payments = [];
+        }
 
         // Validate Sums
         $sum = $data->invoiceNet + $data->invoiceVatTotal;
@@ -153,14 +162,15 @@ class DocumentsManager
         phore_file($targetOrigFile)->getDirname()->assertDirectory(true);
         phore_file($origFile)->rename($targetOrigFile);
 
-        // Connect Payments
-        $obj = $yamlFile->get_yaml(T_TaxMeta::class);
-        $obj->file = $relTargetOrigFile;
-        
-        // Connect the Payments
-        $obj = $this->connectPayments($obj);
-        
-        $yamlFile->set_yaml($obj);
+        $data->file = $relTargetOrigFile;
+        if ($data->direction === 'inbound') {
+            $data = $this->connectPayments($data);
+        }
+        $metadata = (array) $data;
+        if ($data->direction === 'outbound' && $data->invoiceCurrency === 'EUR') {
+            unset($metadata['payments']);
+        }
+        $yamlFile->set_yaml($metadata);
 
         phore_file($yamlFile)->rename($targetMetaFile);
 
@@ -169,12 +179,21 @@ class DocumentsManager
 
     public function scan(bool $resetConnections = false) {
 
+        $this->outboundBookings = $this->receivables->bookings();
         if ($resetConnections) {
-            Out::TextWarning("Resetting all connections.");
+            Out::TextWarning("Resetting inbound legacy connections.");
+            $inboundFiles = [];
+            foreach ($this->documentsDir->genWalk('*.tax.yml', true) as $file) {
+                $meta = phore_file($file)->get_yaml(T_TaxMeta::class);
+                if ($meta->senderVatNumber !== $this->config->my_vat_id) {
+                    $inboundFiles[$meta->file] = true;
+                }
+            }
             foreach ($this->paymentsTable->getGenerator() as $curPayment) {
-                /* @var $curPayment PaymentsEntity */
-                $curPayment->invoiceFile = "";
-                $curPayment->invoiceDiff = null;
+                if (isset($inboundFiles[$curPayment->invoiceFile])) {
+                    $curPayment->invoiceFile = "";
+                    $curPayment->invoiceDiff = null;
+                }
             }
             $this->paymentsTable->save();
         }
@@ -208,6 +227,8 @@ class DocumentsManager
         $this->accountsSuppliersTable->sort("supplierId");
         $this->accountsSuppliersTable->save();
         $this->removeEmptyDirectories($this->brixEnv->rootDir->withRelativePath($this->config->documents_dir));
+        $count = $this->receivables->rebuildAutomatic();
+        Out::TextSuccess("Rebuilt $count automatic outbound bookings.");
     }
 
 
@@ -235,7 +256,7 @@ class DocumentsManager
     }
 
 
-    public function getJournalManager(string $from=null, string $till = null) : JournalManager {
+    public function getJournalManager(?string $from = null, ?string $till = null) : JournalManager {
         $j =  new JournalManager();
         foreach ($this->documentsDir->genWalk("*.tax.yml", true) as $doc) {
             $meta = phore_file($doc)->get_yaml(T_TaxMeta::class);

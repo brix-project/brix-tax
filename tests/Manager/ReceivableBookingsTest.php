@@ -1,0 +1,238 @@
+<?php
+
+declare(strict_types=1);
+
+$autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
+require is_file($autoload) ? $autoload : dirname(__DIR__, 4) . '/autoload.php';
+
+use Brix\Tax\Helper\CSVEntityTable;
+use Brix\Tax\Manager\BookingToolSet;
+use Brix\Tax\Manager\InboundPaymentsManager;
+use Brix\Tax\Manager\ReceivableBookingsManager;
+use Brix\Tax\Manager\ReceivableUpgrade;
+use Brix\Tax\Tables\Bookings\BookingEntity;
+use Brix\Tax\Tables\Bookings\BookingsTable;
+use Brix\Tax\Tables\Payments\PaymentsEntity;
+use Brix\Tax\Tables\Payments\PaymentsTable;
+
+function checkReceivable(bool $condition, string $message): void
+{
+    if (!$condition) {
+        throw new RuntimeException($message);
+    }
+}
+
+function expectInvalidReceivable(callable $fn, string $message): void
+{
+    try {
+        $fn();
+    } catch (InvalidArgumentException $exception) {
+        return;
+    }
+    throw new RuntimeException($message);
+}
+
+$root = sys_get_temp_dir() . '/receivable-bookings-' . bin2hex(random_bytes(8));
+mkdir($root);
+mkdir("$root/documents");
+$docs = phore_dir("$root/documents");
+$paymentsPath = "$root/payments.csv";
+$bookingsPath = "$root/" . BookingsTable::FILE_NAME;
+
+try {
+    $makeInvoice = static function (
+        string $number,
+        float $total,
+        string $date = '2026-01-01',
+        string $direction = 'outbound',
+        string $currency = 'EUR',
+        array $legacyPayments = [],
+    ) use ($root): void {
+        $file = "$number.pdf";
+        $meta = [
+            'type' => 'invoice', 'direction' => $direction,
+            'senderName' => 'Sender', 'senderVatNumber' => $direction === 'outbound' ? 'DE123' : 'DE456',
+            'recipientName' => 'Musterfirma', 'customerNumber' => 'K123',
+            'invoiceNumber' => $number, 'invoiceDate' => $date, 'invoiceDueDate' => '2099-01-01',
+            'invoiceCurrency' => $currency, 'invoiceTotal' => $total,
+            'invoiceVatTotal' => 0.0, 'invoiceVatRate' => 0, 'invoiceNet' => $total,
+            'classification' => 'services', 'description' => 'Test', 'file' => $file,
+        ];
+        if ($legacyPayments !== []) {
+            $meta['payments'] = $legacyPayments;
+        }
+        phore_file("$root/documents/$file.tax.yml")->set_yaml($meta);
+    };
+    $makeInvoice('X-1000', 100);
+    $makeInvoice('X-1001', 60);
+    $makeInvoice('X-1002', 40);
+    $makeInvoice('X-1003', 10);
+    $makeInvoice('X-1004', 50);
+    $makeInvoice('X-1005', 20);
+    $makeInvoice('X-1006', 30, legacyPayments: [[
+        'paymentId' => 'P-LEGACY', 'paymentAmount' => 30, 'paymentDate' => '2026-01-07',
+    ]]);
+    $makeInvoice('X-0999', 25, '2024-01-01');
+    $makeInvoice('IN-1007', 30, direction: 'inbound', legacyPayments: [[
+        'paymentId' => 'P-INBOUND', 'paymentAmount' => -30, 'paymentDate' => '2026-01-07',
+    ]]);
+    $makeInvoice('X-USD', 90, currency: 'USD', legacyPayments: [[
+        'paymentId' => 'P-FOREIGN', 'paymentAmount' => 90, 'paymentDate' => '2026-01-07',
+    ]]);
+
+    $payments = new PaymentsTable(PaymentsEntity::class, $paymentsPath);
+    $add = static function (
+        string $id,
+        float $amount,
+        string $references,
+        string $date = '2026-01-07',
+        string $currency = 'EUR',
+        string $legacyFile = '',
+    ) use ($payments): void {
+        $payment = new PaymentsEntity(
+            $id, 'BANK', $date, $amount, $currency, $amount, $currency,
+            'Musterfirma', 'DE123', $references,
+        );
+        $payment->invoiceFile = $legacyFile;
+        $payment->invoiceDiff = $legacyFile === '' ? null : 0.0;
+        $payments->addObject($payment);
+    };
+    $add('P-PART-1', 60, 'Re X-1000', '2026-01-02');
+    $add('P-PART-2', 39.98, 'Re X-1000', '2026-01-03');
+    $add('P-BUNDLE', 100, 'Re X-1001 und X-1002');
+    $add('P-OVER', 15, 'Re X-1003');
+    $add('P-MANUAL', 30, 'Abweichender Text');
+    $add('P-REFUND', -10, 'Rückzahlung');
+    $add('P-AMBIG', 10, 'Re X-1004 X-1005');
+    $add('P-INBOUND', -30, 'IN-1007', legacyFile: 'IN-1007.pdf');
+    $add('P-FOREIGN', 90, 'Re X-USD', currency: 'USD', legacyFile: 'X-USD.pdf');
+    $add('P-LEGACY', 30, 'Re X-1006', legacyFile: 'X-1006.pdf');
+    $add('P-PREFIX', 100, 'Re X-10001');
+    $payments->save();
+    // Fremde CSV-Spalten und unveränderte Bankwerte über den Cleanup erhalten.
+    $raw = fopen($paymentsPath, 'r');
+    $header = fgetcsv($raw, escape: "\\");
+    $rows = [];
+    while (($row = fgetcsv($raw, escape: "\\")) !== false) {
+        $rows[] = [...$row, 'extra-' . $row[0]];
+    }
+    fclose($raw);
+    CSVEntityTable::writeRowsAtomic($paymentsPath, [...$header, 'customColumn'], $rows);
+
+    // Cleanup betrifft nur Ausgangsrechnungen des neuen Scopes.
+    $inboundHash = hash_file('sha256', "$root/documents/IN-1007.pdf.tax.yml");
+    $foreignHash = hash_file('sha256', "$root/documents/X-USD.pdf.tax.yml");
+    $upgrade = new ReceivableUpgrade($docs, $paymentsPath, 'DE123');
+    checkReceivable($upgrade->run() === ['documents' => 1, 'payments' => 1, 'unresolved' => 0], 'Upgrade scope');
+    checkReceivable($upgrade->run() === ['documents' => 0, 'payments' => 0, 'unresolved' => 0], 'Upgrade idempotence');
+    checkReceivable(hash_file('sha256', "$root/documents/IN-1007.pdf.tax.yml") === $inboundHash, 'Inbound YAML changed');
+    checkReceivable(hash_file('sha256', "$root/documents/X-USD.pdf.tax.yml") === $foreignHash, 'Foreign YAML changed');
+    checkReceivable(!array_key_exists('payments', phore_file("$root/documents/X-1006.pdf.tax.yml")->get_yaml()), 'Legacy YAML field retained');
+    checkReceivable(str_contains(file_get_contents($paymentsPath), 'extra-P-LEGACY'), 'Custom CSV column lost');
+    $paymentHash = hash_file('sha256', $paymentsPath);
+    $manager = new ReceivableBookingsManager($docs, $paymentsPath, $bookingsPath);
+    $legacy = $manager->payments();
+    checkReceivable($legacy->select(['paymentId' => 'P-LEGACY'])->invoiceFile === '', 'Legacy outbound link retained');
+    checkReceivable($legacy->select(['paymentId' => 'P-INBOUND'])->invoiceFile === 'IN-1007.pdf', 'Inbound link lost');
+
+    // Teilzahlungen, eindeutige Sammelzahlung, Überzahlung und Legacy-Neuaufbau.
+    checkReceivable($manager->rebuildAutomatic() === 6, 'Unexpected automatic booking count');
+    $bookings = $manager->bookings();
+    checkReceivable($bookings->invoiceCents('X-1000') === 9998, 'Partial payments not summed');
+    checkReceivable($bookings->invoiceCents('X-1001') === 6000, 'Bundle first invoice');
+    checkReceivable($bookings->invoiceCents('X-1002') === 4000, 'Bundle second invoice');
+    checkReceivable($bookings->paymentCents('P-BUNDLE') === 10000, 'Bundle overallocated');
+    checkReceivable($bookings->invoiceCents('X-1003') === 1000, 'Overpayment not capped');
+    checkReceivable($bookings->paymentCents('P-AMBIG') === 0, 'Ambiguous payment auto-assigned');
+    checkReceivable($bookings->paymentCents('P-PREFIX') === 0, 'Invoice-number prefix matched');
+    checkReceivable($bookings->invoiceCents('X-1006') === 3000, 'Legacy assignment not rebuilt');
+    $open = array_column($manager->payments()->getUnassignedPayments($bookings), 'remainingCents', null);
+    checkReceivable(in_array(500, $open, true), 'Overpayment residual missing');
+
+    // Vorschau und Bestätigung: kein Schreibzugriff bei Preview.
+    $manual = [['paymentId' => 'P-MANUAL', 'amountCents' => 3000]];
+    $before = hash_file('sha256', $bookingsPath);
+    $manager->validateManualProposal('X-1004', $manual);
+    checkReceivable(hash_file('sha256', $bookingsPath) === $before, 'Preview modified CSV');
+    expectInvalidReceivable(
+        fn () => $manager->commitManual('X-1004', [['paymentId' => 'P-MANUAL', 'amountCents' => 3001]]),
+        'Overallocated payment accepted',
+    );
+    checkReceivable(hash_file('sha256', $bookingsPath) === $before, 'Rejected proposal modified CSV');
+    checkReceivable($manager->commitManual('X-1004', $manual) === 1, 'Manual booking failed');
+    $manager->commitManual('X-1000', [[
+        'internalAccount' => 'ROUNDING', 'amountCents' => 2, 'comment' => 'Cent-Differenz',
+    ]]);
+    $badDebt = [[
+        'internalAccount' => 'BAD_DEBT', 'amountCents' => 2000, 'comment' => 'Uneinbringlich',
+    ]];
+    expectInvalidReceivable(fn () => $manager->commitManual('X-1004', $badDebt), 'Unauthorized BAD_DEBT');
+    checkReceivable($manager->commitManual('X-1004', $badDebt, true) === 1, 'Explicit BAD_DEBT rejected');
+
+    // Rückzahlung öffnet die Forderung wieder. Rebuild erhält manuelle Buchungen.
+    $manager->commitManual('X-1004', [['paymentId' => 'P-REFUND', 'amountCents' => -1000]]);
+    $manager->rebuildAutomatic();
+    $after = hash_file('sha256', $bookingsPath);
+    $manager->rebuildAutomatic();
+    checkReceivable(hash_file('sha256', $bookingsPath) === $after, 'Rebuild is not idempotent');
+    $bookings = $manager->bookings();
+    $balance = $manager->balance($manager->document('X-1004'), $bookings);
+    checkReceivable($balance['bankCents'] === 2000 && $balance['internalCents'] === 2000, 'Internal balance mixed with bank payments');
+    checkReceivable($balance['remainingCents'] === 1000, 'Refund did not reopen invoice');
+    checkReceivable($manager->balance($manager->document('X-1000'), $bookings)['status'] === 'settled', 'Rounding did not settle invoice');
+    $manualRows = array_filter($bookings->getData(), fn ($row) => $row->origin === BookingEntity::MANUAL);
+    checkReceivable(count($manualRows) === 4, 'Manual entries lost during rebuild');
+
+    // Offene Ausgangsrechnungen aller Jahre, keine bezahlten oder fremden Belege.
+    $list = new InboundPaymentsManager($docs, $manager);
+    $openInvoices = array_column($list->getOpenInvoices(), 'Invoice Id');
+    sort($openInvoices);
+    checkReceivable($openInvoices === ['X-0999', 'X-1004', 'X-1005'], 'Unexpected open invoice export scope');
+
+    // Toolset-Suche ohne Provider-Call; AND/OR und offene Teilzahlungen.
+    $tools = new BookingToolSet($manager, 'X-1004');
+    $search = json_decode($tools->searchPayments(
+        '2026-01-01', '2026-01-31', '["/Musterfirma/i","/X-1003/i"]', true, true, 0, 0,
+    ), true, flags: JSON_THROW_ON_ERROR);
+    checkReceivable($search['totalMatches'] === 1 && $search['matches'][0]['remainingCents'] === 500, 'Open regex search');
+    $search = json_decode($tools->searchPayments(
+        '', '', '["/X-1003/i","/X-10001/i"]', false, true, 0, 0,
+    ), true, flags: JSON_THROW_ON_ERROR);
+    checkReceivable($search['totalMatches'] === 2, 'OR regex search');
+    $tools->beginTurn(false);
+    expectInvalidReceivable(
+        fn () => $tools->setBookingProposal('[{"internalAccount":"BAD_DEBT","amountCents":1000,"comment":"Test"}]'),
+        'AI tool allowed BAD_DEBT without authorization',
+    );
+    checkReceivable($tools->proposal() === [], 'Rejected AI proposal remained active');
+    $tools->beginTurn(true);
+    $before = hash_file('sha256', $bookingsPath);
+    $tools->setBookingProposal('[{"internalAccount":"BAD_DEBT","amountCents":1000,"comment":"Test"}]');
+    checkReceivable(hash_file('sha256', $bookingsPath) === $before, 'AI tool wrote CSV');
+
+    checkReceivable(hash_file('sha256', $paymentsPath) === $paymentHash, 'Booking modified raw payments');
+    // Simulierter Fehler beim CSV-Aufbau: die Originaldatei bleibt unverändert.
+    $before = hash_file('sha256', $bookingsPath);
+    $brokenRows = (function (): Generator {
+        yield ['partial'];
+        throw new RuntimeException('Simulated write failure');
+    })();
+    $failed = false;
+    try {
+        CSVEntityTable::writeRowsAtomic($bookingsPath, ['test'], $brokenRows);
+    } catch (RuntimeException $exception) {
+        $failed = $exception->getMessage() === 'Simulated write failure';
+    }
+    checkReceivable($failed && hash_file('sha256', $bookingsPath) === $before, 'Non-atomic CSV write');
+
+    echo "ReceivableBookingsTest OK\n";
+} finally {
+    $iterator = new RecursiveIteratorIterator(
+        new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+        RecursiveIteratorIterator::CHILD_FIRST,
+    );
+    foreach ($iterator as $entry) {
+        $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+    }
+    rmdir($root);
+}
