@@ -15,6 +15,8 @@ use Brix\Tax\Tables\Bookings\BookingEntity;
 use Brix\Tax\Tables\Bookings\BookingsTable;
 use Brix\Tax\Tables\Payments\PaymentsEntity;
 use Brix\Tax\Tables\Payments\PaymentsTable;
+use Brix\Tax\Tax;
+use Phore\Cli\Types\T_Command;
 
 function checkReceivable(bool $condition, string $message): void
 {
@@ -436,6 +438,37 @@ try {
     $amounts = array_column($differences, 'amount');
     sort($amounts, SORT_STRING);
     checkReceivable($amounts === ['-10.00', '10.00', '4.00', '9.99'], 'Incorrect exported signed differences');
+
+    // CLI-Binding der tatsächlichen Action-Signatur, ohne Provider oder produktive Daten.
+    $method = new ReflectionMethod(Tax::class, 'autobuchung');
+    $command = T_Command::CreateFromReflection($method);
+    $capture = new class {
+        public array $received = [];
+
+        public function autobuchung(?string $invId, ?string $year, array $argv): void
+        {
+            $this->received = [$invId, $year, $argv];
+        }
+    };
+    foreach ([
+        [[], [null, null, []]],
+        [['--year', '2026'], [null, '2026', []]],
+        [['--year=2026'], [null, '2026', []]],
+        [['--invId', 'X-12345'], ['X-12345', null, []]],
+        [['--invId', '2026'], ['2026', null, []]],
+        [['2026'], [null, null, ['2026']]],
+    ] as [$options, $expected]) {
+        $arguments = [];
+        $command->dispatch($options, $arguments, $capture);
+        checkReceivable($capture->received === $expected, 'Incorrect autobuchung CLI argument binding');
+    }
+    // Ungültige Selektoren müssen vor Zugriff auf die Buchhaltungsdaten abgewiesen werden.
+    $tax = (new ReflectionClass(Tax::class))->newInstanceWithoutConstructor();
+    expectInvalidReceivable(fn () => $tax->autobuchung(argv: ['2026']), 'Bare year accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(invId: '2026', year: '2026'), 'Combined filters accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(year: '26'), 'Invalid year accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(year: ''), 'Empty year accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(invId: ''), 'Empty invoice selector accepted');
 
     // Sammelmodus: Jahresfilter der Zahlungsliste, kein Dialog ohne Änderung.
     $makeInvoice('X-BATCH-NONE', 200.00, '2090-01-01');

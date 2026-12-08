@@ -71,14 +71,15 @@ die CSV weiterhin die Spaltenüberschriften.
 
 ```bash
 brix tax autobuchung
-brix tax autobuchung 2026
-brix tax autobuchung X-12345
+brix tax autobuchung --year 2026
+brix tax autobuchung --invId X-12345
 ```
 
 Ohne Parameter prüft `autobuchung` alle offenen EUR-Ausgangsrechnungen
-aller Jahre, nach Fälligkeit sortiert. Ein vierstelliger Parameter
-filtert nach Rechnungsjahr, andere Parameter werden als Rechnungsnummer
-interpretiert. Der Einzelmodus bleibt interaktiv, auch ohne Treffer.
+aller Jahre, nach Fälligkeit sortiert. `--year` filtert nach Rechnungsjahr;
+`--invId` wählt eine einzelne Rechnung, auch bei vierstelliger Nummer.
+Beide Optionen sind gegenseitig exklusiv. Positionsargumente sind nicht
+zulässig. Der Einzelmodus bleibt interaktiv, auch ohne Treffer.
 
 Im Sammelmodus wird vor jeder Suche eine Log-Zeile mit Fortschritt,
 Rechnungsnummer, Empfänger, Rechnungsdatum, Fälligkeit, Betrag,
@@ -186,7 +187,7 @@ zurückgenommen werden; anschließend die Zahlung neu zuordnen:
 
 ```bash
 brix tax undo_payment_difference X-12345 "Nachzahlung"
-brix tax autobuchung X-12345
+brix tax autobuchung --invId X-12345
 ```
 
 Der normale Zeitraumexport enthält `zahlungsdifferenzen.csv` mit
@@ -199,7 +200,7 @@ die steuerliche Einordnung erfolgt durch den Steuerberater.
 
 ```bash
 brix tax cancel X-12345 "Auftrag zurückgezogen"
-# Oder in autobuchung X-12345: /storno Auftrag zurückgezogen
+# Oder in autobuchung --invId X-12345: /storno Auftrag zurückgezogen
 ```
 
 Nur positive EUR-Ausgangsrechnungen ohne bestehende Bank- oder interne
