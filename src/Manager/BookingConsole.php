@@ -24,7 +24,10 @@ final class BookingConsole
         if (!stream_isatty(STDIN)) {
             throw new \RuntimeException('autobuchung requires an interactive terminal');
         }
-        $this->manager->document($invoiceNumber);
+        $meta = $this->manager->document($invoiceNumber);
+        if ($meta->cancelledAt !== null) {
+            throw new \InvalidArgumentException("Invoice '$invoiceNumber' is already cancelled");
+        }
         $tools = new BookingToolSet($this->manager, $invoiceNumber);
         $context = new AiContext(prompts: [
             new DeveloperPrompt(
@@ -55,9 +58,30 @@ final class BookingConsole
             $this->showProposal($invoiceNumber, $proposal, $allowBadDebt);
 
             // readline() unterscheidet EOF/Ctrl-D von Enter, anders als AskLine().
-            $input = readline('Anweisung | Enter = buchen | /abort = abbrechen: ');
+            $input = readline('Anweisung | Enter = buchen | /storno <Grund> | /abort = abbrechen: ');
             if ($input === false || $input === '/abort') {
                 Out::TextInfo('Abgebrochen; keine Buchung gespeichert.');
+                return;
+            }
+            // Storno wird lokal verarbeitet; die AI kann weder vorschlagen noch speichern.
+            if (preg_match('/^\/storno(?:\s|$)/', $input) === 1) {
+                $reason = trim(substr($input, strlen('/storno')));
+                if ($reason === '') {
+                    Out::TextWarning('Stornogrund fehlt; keine Änderung gespeichert.');
+                    return;
+                }
+                $meta = $this->manager->previewCancellation($invoiceNumber, $reason);
+                Out::TextInfo(sprintf(
+                    'Storno %s: %.2f EUR; Grund: %s',
+                    $invoiceNumber, -$meta->invoiceTotal, $this->terminalText($reason),
+                ));
+                $confirmation = readline('Enter = Storno bestätigen | /abort = abbrechen: ');
+                if ($confirmation !== '') {
+                    Out::TextInfo('Abgebrochen; kein Storno gespeichert.');
+                    return;
+                }
+                $this->manager->cancel($invoiceNumber, $reason);
+                Out::TextSuccess("Rechnung $invoiceNumber storniert.");
                 return;
             }
             if ($input === '') {

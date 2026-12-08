@@ -265,6 +265,85 @@ try {
     }
     checkReceivable($failed && hash_file('sha256', $bookingsPath) === $before, 'Non-atomic CSV write');
 
+    // Storno eines unbezahlten Vorjahresbelegs, ohne Buchungs- oder Bankdaten zu ändern.
+    $lastYear = (int) date('Y') - 1;
+    $today = date('Y-m-d');
+    $makeInvoice('X-CANCEL', 119.00, "$lastYear-12-31");
+    $path = "$root/documents/X-CANCEL.pdf.tax.yml";
+    $meta = phore_file($path)->get_yaml();
+    $meta['invoiceNet'] = 100.00;
+    $meta['invoiceVatTotal'] = 19.00;
+    $meta['invoiceVatRate'] = 19;
+    phore_file($path)->set_yaml($meta);
+    $meta = phore_file($path)->get_yaml();
+    file_put_contents("$root/documents/X-CANCEL.pdf", 'test original');
+    $yamlBefore = hash_file('sha256', $path);
+    $bookingBefore = hash_file('sha256', $bookingsPath);
+    $manager->previewCancellation('X-CANCEL', 'Auftrag zurückgezogen');
+    checkReceivable(hash_file('sha256', $path) === $yamlBefore, 'Cancellation preview wrote YAML');
+    expectInvalidReceivable(fn () => $manager->cancel('X-CANCEL', ''), 'Empty reason accepted');
+    expectInvalidReceivable(fn () => $manager->cancel('X-1000', 'Paid'), 'Paid invoice cancelled');
+    expectInvalidReceivable(fn () => $manager->cancel('X-1004', 'Partial'), 'Partially paid invoice cancelled');
+    $manager->cancel('X-CANCEL', 'Auftrag zurückgezogen');
+    $cancelled = $manager->document('X-CANCEL');
+    checkReceivable($cancelled->cancelledAt === $today, 'Cancellation date missing');
+    checkReceivable($cancelled->cancellationReason === 'Auftrag zurückgezogen', 'Cancellation reason missing');
+    $expectedMeta = [...$meta, 'cancelledAt' => $today, 'cancellationReason' => 'Auftrag zurückgezogen'];
+    checkReceivable(phore_file($path)->get_yaml() === $expectedMeta, 'Original metadata changed');
+    expectInvalidReceivable(fn () => $manager->cancel('X-CANCEL', 'Again'), 'Double cancellation accepted');
+    expectInvalidReceivable(fn () => $manager->commitManual('X-CANCEL', $manual), 'Cancelled invoice booked');
+    checkReceivable(hash_file('sha256', $bookingsPath) === $bookingBefore, 'Cancellation changed bookings');
+    checkReceivable(hash_file('sha256', $paymentsPath) === $paymentHash, 'Cancellation changed bank data');
+    $balance = $manager->balance($cancelled, $manager->bookings());
+    checkReceivable($balance['status'] === 'cancelled' && $balance['remainingCents'] === 0
+        && $balance['settledCents'] === 0, 'Cancelled invoice balance');
+    checkReceivable(!in_array('X-CANCEL', array_column($list->getOpenInvoices(), 'Invoice Id'), true),
+        'Cancelled invoice exported as open');
+    $fullList = array_column($list->getList(), null, 'Invoice Id');
+    checkReceivable($fullList['X-CANCEL']['Status'] === 'cancelled', 'Cancellation status not shown');
+
+    // Journal und Export nach dem Datum der jeweiligen Buchung filtern.
+    $reflection = new ReflectionClass(\Brix\Tax\Manager\DocumentsManager::class);
+    $documents = $reflection->newInstanceWithoutConstructor();
+    $reflection->getProperty('documentsDir')->setValue($documents, $docs);
+    $oldJournal = $documents->getJournalManager("$lastYear-12-31", "$lastYear-12-31")->getJournal();
+    $newJournal = $documents->getJournalManager($today, $today)->getJournal();
+    $oldEntries = array_column($oldJournal, null, 'invoiceNumber');
+    $newEntries = array_column($newJournal, null, 'invoiceNumber');
+    checkReceivable(isset($oldEntries['X-CANCEL']) && $oldEntries['X-CANCEL']->net_amount_credit === 100.0,
+        'Original invoice disappeared from prior year');
+    checkReceivable(!isset($oldEntries['STORNO-X-CANCEL']) && !isset($newEntries['X-CANCEL']),
+        'Wrong journal period');
+    $entry = $newEntries['STORNO-X-CANCEL'];
+    checkReceivable($entry->net_amount_credit === -100.0 && $entry->vat_credit === -19.0
+        && $entry->file === 'X-CANCEL.pdf', 'Incorrect reversal journal entry');
+    $combined = $documents->getJournalManager("$lastYear-12-31", $today)->getJournal();
+    $cancelEntries = array_values(array_filter($combined, static fn ($row): bool =>
+        in_array($row->invoiceNumber, ['X-CANCEL', 'STORNO-X-CANCEL'], true)));
+    checkReceivable(count($cancelEntries) === 2
+        && array_sum(array_column($cancelEntries, 'net_amount_credit')) === 0.0
+        && array_sum(array_column($cancelEntries, 'vat_credit')) === 0.0, 'Reversal did not net to zero');
+    $export = phore_dir("$root/export")->assertDirectory(true);
+    $documents->createExport($export, $today, $today);
+    $handle = fopen("$root/export/stornos.csv", 'r');
+    $header = fgetcsv($handle, escape: '');
+    $row = array_combine($header, fgetcsv($handle, escape: ''));
+    fclose($handle);
+    checkReceivable($row['invoiceNumber'] === 'X-CANCEL' && (float) $row['gross'] === -119.0,
+        'Cancellation export missing');
+    checkReceivable(file_get_contents("$root/export/" . $row['originalFile']) === 'test original',
+        'Original document missing from cancellation export');
+
+    // Eine spätere Zahlung zur stornierten Rechnung bleibt unzugeordnet.
+    $latePayments = $manager->payments();
+    $latePayments->addObject(new PaymentsEntity(
+        'P-CANCELLED', 'BANK', $today, 119.0, 'EUR', 119.0, 'EUR', 'Musterfirma', 'DE123', 'Re X-CANCEL',
+    ));
+    $latePayments->save();
+    $manager->rebuildAutomatic();
+    $manager->rebuildAutomatic();
+    checkReceivable($manager->bookings()->paymentCents('P-CANCELLED') === 0, 'Cancelled invoice auto-booked');
+
     echo "ReceivableBookingsTest OK\n";
 } finally {
     $iterator = new RecursiveIteratorIterator(

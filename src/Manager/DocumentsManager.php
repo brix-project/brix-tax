@@ -232,6 +232,9 @@ class DocumentsManager
         $taxConfig = $docfusionFacade->promptFileWithCast($file->getUri(), cast: T_TaxMeta::class);
 
 
+        // Stornos werden ausschließlich durch den Operator gesetzt, nicht durch Docfusion.
+        $taxConfig->cancelledAt = null;
+        $taxConfig->cancellationReason = null;
         $taxConfig->file = $file->getUri();
 
         $metaFile->set_yaml((array)$taxConfig);
@@ -243,23 +246,41 @@ class DocumentsManager
         $j =  new JournalManager();
         foreach ($this->documentsDir->genWalk("*.tax.yml", true) as $doc) {
             $meta = phore_file($doc)->get_yaml(T_TaxMeta::class);
-            if ($from !== null && $meta->invoiceDate < $from)
-                continue;
-            if ($till !== null && $meta->invoiceDate > $till)
-                continue;
-
-            $j->addEntry($meta);
+            $j->addEntry($meta, $from, $till);
         }
         return $j;
     }
 
 
     public function createExport(PhoreDirectory $exportDir, $fromDate, $tillDate) {
-        $journalManager = new JournalManager($this->brixEnv, $this->config->my_vat_id);
         $targetOutbound = $exportDir->withRelativePath("outbound")->assertDirectory(true);
         $targetInbound = $exportDir->withRelativePath("inbound")->assertDirectory(true);
+        $targetCancellations = $exportDir->withRelativePath('stornos')->assertDirectory(true);
+        $cancellations = [];
         foreach ($this->documentsDir->genWalk("*.tax.yml", true) as $doc) {
             $meta = phore_file($doc)->get_yaml(T_TaxMeta::class);
+            // Stornobelege nach Stornodatum exportieren, auch wenn die Rechnung aus einem Vorjahr stammt.
+            if ($meta->cancelledAt !== null
+                && $meta->cancelledAt >= $fromDate && $meta->cancelledAt <= $tillDate) {
+                $source = $this->documentsDir->withRelativePath($meta->file)->asFile();
+                $name = $meta->invoiceDate . '__' . phore_slugify($meta->invoiceNumber)
+                    . '__' . substr(sha1($meta->file), 0, 12);
+                $target = $targetCancellations->withFileName($name, phore_file($meta->file)->getExtension());
+                $source->copyTo($target);
+                $cancellations[] = [
+                    'invoiceNumber' => $meta->invoiceNumber,
+                    'invoiceDate' => $meta->invoiceDate,
+                    'cancelledAt' => $meta->cancelledAt,
+                    'recipient' => $meta->recipientName,
+                    'net' => -$meta->invoiceNet,
+                    'vat' => -$meta->invoiceVatTotal,
+                    'gross' => -$meta->invoiceTotal,
+                    'currency' => $meta->invoiceCurrency,
+                    'reason' => $meta->cancellationReason,
+                    'originalFile' => 'stornos/' . basename((string) $target),
+                ];
+            }
+
             if ($meta->invoiceDate < $fromDate || $meta->invoiceDate > $tillDate)
                 continue;            
             $targetDir = $targetInbound;
@@ -270,6 +291,12 @@ class DocumentsManager
             
             $this->documentsDir->withRelativePath($meta->file)->asFile()->copyTo($targetDir->withFileName($targetFileName, phore_file($meta->file)->getExtension()));
         }
+        usort($cancellations, static fn (array $a, array $b): int =>
+            [$a['cancelledAt'], $a['invoiceNumber']] <=> [$b['cancelledAt'], $b['invoiceNumber']]);
+        $exportDir->withFileName('stornos.csv')->set_csv($cancellations, [
+            'invoiceNumber', 'invoiceDate', 'cancelledAt', 'recipient', 'net', 'vat',
+            'gross', 'currency', 'reason', 'originalFile',
+        ]);
     }
 
 

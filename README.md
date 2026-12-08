@@ -96,6 +96,8 @@ Im interaktiven Terminal:
   — Forderungsausfall ausdrücklich für diesen Vorschlag erlauben.
 - Leere Eingabe (Enter) — den vollständigen angezeigten, validierten
   Vorschlag speichern. Ohne gültigen Vorschlag wird nichts geschrieben.
+- `/storno Auftrag zurückgezogen` — Storno vorschauen; Enter bestätigt,
+  jede andere Eingabe oder EOF bricht ohne Speicherung ab.
 - `/abort` oder EOF (Ctrl-D) — abbrechen, ohne zu speichern.
 
 Für jede weitere Revision mit Forderungsausfall muss `/bad-debt` erneut
@@ -139,12 +141,37 @@ erst nach erfolgreichem Aufbau im Speicher atomar ersetzt.
 Falsche manuelle Zuordnungen können bei gestoppten Buchungsprozessen direkt
 in der CSV korrigiert oder entfernt werden. Eine korrigierte automatische
 Zuordnung muss als `manual` markiert sein, wenn sie den nächsten Scan
-überdauern soll. Keine Währungsumrechnung, Storno- oder steuerliche
-Sonderbehandlung; die Tabelle dient der Zahlungszuordnung und ersetzt
-kein Buchhaltungsjournal.
+überdauern soll. Keine Währungsumrechnung oder steuerliche Sonderbehandlung; die Tabelle
+dient der Zahlungszuordnung und ersetzt kein Buchhaltungsjournal.
+Stornos werden ausschließlich in den Belegmetadaten gespeichert.
 
 Die spätere Eingangsrechnungs-Tabelle `buchung_eingangsrechnungen.csv`
 ist nicht Bestandteil dieser Implementierung.
+
+## Ausgangsrechnung stornieren
+
+```bash
+brix tax cancel X-12345 "Auftrag zurückgezogen"
+# Oder in autobuchung X-12345: /storno Auftrag zurückgezogen
+```
+
+Nur positive EUR-Ausgangsrechnungen ohne bestehende Bank- oder interne
+Buchungen sind stornierbar. Der CLI-Befehl speichert das aktuelle Datum
+und den Pflichtgrund als `cancelledAt` und `cancellationReason` in der
+`.tax.yml`. Originalbeleg, Beträge und Zahlungsdaten bleiben unverändert.
+Storno nicht durch parallele Belegscans oder direkte YAML-Änderungen
+auslösen. Eine erneute Stornierung wird abgelehnt.
+
+Die Rechnung bleibt mit Status `cancelled` sichtbar, hat keinen offenen
+Betrag und wird von automatischen und manuellen Buchungen ausgeschlossen.
+Spätere Bankzahlungen mit Stornoreferenz bleiben unzugeordnet.
+
+Das Journal enthält die Originalbuchung und die negative Gegenbuchung
+`STORNO-<Rechnungsnummer>` zum Stornodatum. Die Auswertungen berücksichtigen
+beide Einträge im jeweiligen Zeitraum. Der Export enthält außerdem
+`stornos.csv` mit negativen Beträgen, Grund und Referenz auf den
+Originalbeleg im Ordner `stornos/`, auch bei Rechnungen aus Vorjahren.
+Das ist eine interne Auswertungsbuchung, kein neu ausgestellter Stornobeleg.
 
 ## Tests
 
