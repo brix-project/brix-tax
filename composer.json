@@ -12,6 +12,9 @@
         }
     ],
     "require": {
+        "php": "~8.5.0",
+        "ext-readline": "*",
+        "phore/ai-harness": "dev-main",
         "brixlab/core": "dev-main",
         "micx/docfusion-sdk": "dev-main"
     },

@@ -132,12 +132,5 @@ class T_TaxMeta
      */
     public string $description;
 
-    /**
-     * Leave empty array
-     * 
-     * @var T_TaxMetaPayment[] 
-     */
-    public array $payments = [];
-
     public string $file;
 }

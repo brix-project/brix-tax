@@ -1,0 +1,409 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Brix\Tax\Manager;
+
+use Brix\Tax\Tables\Bookings\BookingEntity;
+use Brix\Tax\Tables\Bookings\BookingsTable;
+use Brix\Tax\Tables\Payments\PaymentsEntity;
+use Brix\Tax\Tables\Payments\PaymentsTable;
+use Brix\Tax\Type\T_TaxMeta;
+use Phore\FileSystem\PhoreDirectory;
+
+/**
+ * Zahlungszuordnung für EUR-Ausgangsrechnungen, unabhängig vom Steuerjournal.
+ */
+final class ReceivableBookingsManager
+{
+    public function __construct(
+        private PhoreDirectory $documentsDir,
+        private string $paymentsPath,
+        private string $bookingsPath,
+    ) {
+    }
+
+    /** @return array<string, T_TaxMeta> */
+    public function documents(): array
+    {
+        $documents = [];
+        foreach ($this->documentsDir->genWalk('*.tax.yml', true) as $file) {
+            $meta = phore_file($file)->get_yaml(T_TaxMeta::class);
+            if ($meta->direction !== 'outbound' || $meta->invoiceCurrency !== 'EUR') {
+                continue;
+            }
+            $number = (string) $meta->invoiceNumber;
+            if ($number === '' || isset($documents[$number])) {
+                throw new \RuntimeException("Missing or duplicate outbound invoice number '$number' in $file");
+            }
+            $documents[$number] = $meta;
+        }
+        return $documents;
+    }
+
+    public function document(string $invoiceNumber): T_TaxMeta
+    {
+        return $this->documents()[$invoiceNumber]
+            ?? throw new \InvalidArgumentException("EUR outbound invoice '$invoiceNumber' not found");
+    }
+
+    public function bookings(): BookingsTable
+    {
+        return new BookingsTable($this->bookingsPath);
+    }
+
+    public function payments(): PaymentsTable
+    {
+        return new PaymentsTable(PaymentsEntity::class, $this->paymentsPath);
+    }
+
+    /** Aktueller Ausgleich; Bankzahlungen und interne Buchungen getrennt. */
+    public function balance(T_TaxMeta $meta, BookingsTable $bookings): array
+    {
+        $total = BookingsTable::cents($meta->invoiceTotal);
+        $bank = 0;
+        $internal = 0;
+        $lastDate = '';
+        foreach ($bookings->forInvoice((string) $meta->invoiceNumber) as $row) {
+            if ($row->paymentId !== '') {
+                $bank += BookingsTable::parseAmountCents($row->amount);
+                if ($lastDate === '' || strtotime($row->bookingDate) > strtotime($lastDate)) {
+                    $lastDate = $row->bookingDate;
+                }
+            } else {
+                $internal += BookingsTable::parseAmountCents($row->amount);
+            }
+        }
+        $settled = $bank + $internal;
+        $remaining = $total - $settled;
+        $status = match (true) {
+            $remaining === 0 => 'settled',
+            ($total > 0 && $remaining < 0) || ($total < 0 && $remaining > 0) => 'overpaid',
+            $settled === 0 => 'unpaid',
+            default => 'partially_paid',
+        };
+        return [
+            'totalCents' => $total,
+            'bankCents' => $bank,
+            'internalCents' => $internal,
+            'settledCents' => $settled,
+            'remainingCents' => $remaining,
+            'lastPaymentDate' => $lastDate,
+            'status' => $status,
+        ];
+    }
+
+    private function normalizedReference(string $value): string
+    {
+        return strtoupper(preg_replace('/[\s\-_.\/]/', '', $value));
+    }
+
+    /** @return list<int> Startpositionen im normalisierten Verwendungszweck. */
+    private function invoiceReferenceOffsets(string $rawReference, string $reference, string $number, string $needle): array
+    {
+        if (preg_match('/\AX-[0-9]+\z/i', $number) === 1
+            && preg_match_all('/' . preg_quote($number, '/') . '(?= |\z)/i', $rawReference, $hits, PREG_OFFSET_CAPTURE) > 0) {
+            // Use normalized offsets so overlap checks also work with fallback matches.
+            return array_map(fn (array $hit): int => strlen($this->normalizedReference(substr($rawReference, 0, $hit[1]))), $hits[0]);
+        }
+        return $this->referenceOffsets($reference, $needle);
+    }
+
+    /** @return list<int> Startpositionen im normalisierten Verwendungszweck. */
+    private function referenceOffsets(string $reference, string $needle): array
+    {
+        // X-1234 darf nicht auf die längere Nummer X-12345 matchen.
+        $before = ctype_digit($needle[0]) ? '(?<![0-9])' : '';
+        $after = ctype_digit($needle[strlen($needle) - 1]) ? '(?![0-9])' : '';
+        // Der Lookahead findet auch überlappende Vorkommen.
+        preg_match_all('/(?=' . $before . preg_quote($needle, '/') . $after . ')/', $reference, $hits, PREG_OFFSET_CAPTURE);
+        return array_column($hits[0], 1);
+    }
+
+    /**
+     * Automatik neu aufbauen; manuelle Zuordnungen bleiben erhalten.
+     * Eindeutige Referenzen und vollständig abdeckbare Sammelzahlungen buchen.
+     * Mehrdeutige Referenzen und nicht abdeckbare Sammelzahlungen bleiben offen.
+     */
+    public function rebuildAutomatic(): int
+    {
+        return $this->withLock(function (): int {
+            $documents = $this->documents();
+            $bookings = $this->bookings();
+            $bookings->removeAutomatic();
+            $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
+            $payments = $this->payments();
+            $this->assertStoredAssignments($documents, $bookings, $payments);
+            $available = $payments->getUnassignedPayments($bookings);
+            usort($available, static fn (array $a, array $b): int =>
+                [strtotime($a['payment']->date), $a['payment']->paymentId]
+                    <=> [strtotime($b['payment']->date), $b['payment']->paymentId]);
+
+            $count = 0;
+            foreach ($available as $entry) {
+                $payment = $entry['payment'];
+                $remaining = $entry['remainingCents'];
+                $matches = [];
+                $referenceOwners = [];
+                $reference = $this->normalizedReference($payment->references);
+                $date = strtotime($payment->date);
+                if ($date === false || $payment->paymentId === null || $payment->paymentId === '') {
+                    continue;
+                }
+                foreach ($documents as $meta) {
+                    $number = (string) $meta->invoiceNumber;
+                    $needle = $this->normalizedReference($number);
+                    $invoiceDate = strtotime($meta->invoiceDate);
+                    if (strlen(trim($number)) < 4 || $needle === ''
+                        || $invoiceDate === false || $invoiceDate > $date) {
+                        continue;
+                    }
+                    $offsets = $this->invoiceReferenceOffsets($payment->references, $reference, $number, $needle);
+                    if ($offsets === []) {
+                        continue;
+                    }
+                    // Derselbe Teil des Verwendungszwecks darf nicht für zwei Rechnungen gelten,
+                    // auch wenn eine davon bereits ausgeglichen ist.
+                    $length = strlen($needle);
+                    foreach ($offsets as $start) {
+                        $end = $start + $length;
+                        for ($offset = $start; $offset < $end; ++$offset) {
+                            if (isset($referenceOwners[$offset]) && $referenceOwners[$offset] !== $number) {
+                                continue 4; // Zahlung unverändert zur manuellen Zuordnung lassen.
+                            }
+                            $referenceOwners[$offset] = $number;
+                        }
+                    }
+                    // Nur offene Rechnungen passender Zahlungsrichtung automatisch buchen.
+                    $open = BookingsTable::cents($meta->invoiceTotal) - $bookings->invoiceCents($number);
+                    if (($remaining > 0 && $open > 0 && $meta->invoiceTotal > 0)
+                        || ($remaining < 0 && $open < 0 && $meta->invoiceTotal < 0)) {
+                        $matches[$number] = $open;
+                    }
+                }
+                if ($matches === []) {
+                    continue;
+                }
+                if (count($matches) > 1 && abs(array_sum($matches)) > abs($remaining)) {
+                    continue;
+                }
+                // Bei einer Überzahlung bleibt der nicht benötigte Betrag verfügbar.
+                ksort($matches, SORT_STRING);
+                foreach ($matches as $number => $open) {
+                    $amount = $remaining > 0 ? min($remaining, $open) : max($remaining, $open);
+                    $bookings->addObject(new BookingEntity(
+                        bookingId: $this->nextBookingId($usedIds, $number . "\0" . $payment->paymentId),
+                        invoiceNumber: (string) $number,
+                        paymentId: $payment->paymentId,
+                        amount: BookingsTable::formatAmount($amount),
+                        bookingDate: date('Y-m-d', $date),
+                        origin: BookingEntity::AUTOMATIC,
+                    ));
+                    $remaining -= $amount;
+                    ++$count;
+                }
+            }
+            $bookings->save();
+            return $count;
+        });
+    }
+
+    /**
+     * Validiert einen Vorschlag ohne Seiteneffekt. Beim Commit wird derselbe
+     * Vorschlag unter Lock gegen den aktuellen Datenbestand erneut geprüft.
+     *
+     * @return list<BookingEntity>
+     */
+    public function validateManualProposal(
+        string $invoiceNumber,
+        array $rows,
+        bool $allowBadDebt = false,
+    ): array {
+        return $this->validatedRows(
+            $this->document($invoiceNumber),
+            $rows,
+            $allowBadDebt,
+            $this->bookings(),
+            $this->payments(),
+        );
+    }
+
+    public function commitManual(
+        string $invoiceNumber,
+        array $rows,
+        bool $allowBadDebt = false,
+    ): int {
+        return $this->withLock(function () use ($invoiceNumber, $rows, $allowBadDebt): int {
+            $bookings = $this->bookings();
+            $documents = $this->documents();
+            $meta = $documents[$invoiceNumber]
+                ?? throw new \InvalidArgumentException("EUR outbound invoice '$invoiceNumber' not found");
+            $payments = $this->payments();
+            $this->assertStoredAssignments($documents, $bookings, $payments);
+            $validated = $this->validatedRows($meta, $rows, $allowBadDebt, $bookings, $payments);
+            foreach ($validated as $row) {
+                $bookings->addObject($row);
+            }
+            if ($validated !== []) {
+                $bookings->save();
+            }
+            return count($validated);
+        });
+    }
+
+    /** @return list<BookingEntity> */
+    private function validatedRows(
+        T_TaxMeta $meta,
+        array $rows,
+        bool $allowBadDebt,
+        BookingsTable $bookings,
+        PaymentsTable $payments,
+    ): array {
+        if (!array_is_list($rows)) {
+            throw new \InvalidArgumentException('Booking proposal must be a list of rows');
+        }
+        $number = (string) $meta->invoiceNumber;
+        $total = BookingsTable::cents($meta->invoiceTotal);
+        $settled = $bookings->invoiceCents($number);
+        $available = [];
+        foreach ($payments->getUnassignedPayments($bookings) as $entry) {
+            $available[$entry['payment']->paymentId] = $entry;
+        }
+        $result = [];
+        $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
+        $net = 0;
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                throw new \InvalidArgumentException('Each booking requires an amount in EUR');
+            }
+            $amount = BookingsTable::parseAmountCents($row['amount'] ?? null);
+            if ($amount === 0) {
+                throw new \InvalidArgumentException('Each booking requires a nonzero amount in EUR');
+            }
+            $paymentId = $row['paymentId'] ?? '';
+            $account = $row['internalAccount'] ?? '';
+            $comment = $row['comment'] ?? '';
+            if (!is_string($paymentId) || !is_string($account) || !is_string($comment)
+                || ($paymentId === '') === ($account === '')) {
+                throw new \InvalidArgumentException('Exactly one paymentId or internalAccount is required');
+            }
+            $date = date('Y-m-d');
+            if ($paymentId !== '') {
+                $entry = $available[$paymentId] ?? null;
+                $rest = $entry['remainingCents'] ?? 0;
+                if (($amount > 0 && $rest < $amount) || ($amount < 0 && $rest > $amount)) {
+                    throw new \InvalidArgumentException("Payment '$paymentId' has insufficient available balance");
+                }
+                $timestamp = strtotime($entry['payment']->date);
+                if ($timestamp === false) {
+                    throw new \InvalidArgumentException("Invalid payment date for '$paymentId'");
+                }
+                $date = date('Y-m-d', $timestamp);
+                $available[$paymentId]['remainingCents'] -= $amount;
+            } else {
+                if (!in_array($account, [BookingEntity::ROUNDING, BookingEntity::BAD_DEBT], true)) {
+                    throw new \InvalidArgumentException("Unknown internal account '$account'");
+                }
+                if ($account === BookingEntity::BAD_DEBT
+                    && (!$allowBadDebt || $amount <= 0 || $total <= 0)) {
+                    throw new \InvalidArgumentException('BAD_DEBT requires an explicit operator instruction for a positive receivable');
+                }
+                if (trim($comment) === '') {
+                    throw new \InvalidArgumentException("Internal account '$account' requires a reason");
+                }
+            }
+            $net += $amount;
+            $result[] = new BookingEntity(
+                bookingId: $this->nextBookingId($usedIds, bin2hex(random_bytes(16))),
+                invoiceNumber: $number,
+                paymentId: $paymentId,
+                internalAccount: $account,
+                amount: BookingsTable::formatAmount($amount),
+                bookingDate: $date,
+                origin: BookingEntity::MANUAL,
+                comment: $comment,
+            );
+        }
+        $after = $settled + $net;
+        if ($result !== [] && ($after < min(0, $total) || $after > max(0, $total))) {
+            throw new \InvalidArgumentException("Proposal exceeds the invoice balance for '$number'");
+        }
+        return $result;
+    }
+
+    private function assertStoredAssignments(
+        array $documents,
+        BookingsTable $bookings,
+        PaymentsTable $payments,
+    ): void {
+        $paymentById = [];
+        foreach ($payments->getGenerator() as $payment) {
+            $paymentById[$payment->paymentId] = $payment;
+        }
+        foreach ($bookings->getGenerator() as $row) {
+            if (!isset($documents[$row->invoiceNumber])) {
+                throw new \RuntimeException("Booking '{$row->bookingId}' refers to an unknown EUR outbound invoice '{$row->invoiceNumber}'");
+            }
+            if ($row->paymentId === '') {
+                continue;
+            }
+            $payment = $paymentById[$row->paymentId] ?? null;
+            if ($payment === null || $payment->currency !== 'EUR'
+                || (BookingsTable::parseAmountCents($row->amount) > 0) !== ($payment->amount > 0)) {
+                throw new \RuntimeException("Booking '{$row->bookingId}' refers to an invalid payment '{$row->paymentId}'");
+            }
+        }
+        // Auch direkt editierte CSV-Einträge dürfen Zahlungsbeträge nicht überschreiten.
+        $payments->getUnassignedPayments($bookings);
+    }
+
+    /** Reserviert eine kurze ID; bei Kollision wird deterministisch weitergesucht. */
+    private function nextBookingId(array &$usedIds, string $seed): string
+    {
+        for ($attempt = 0; ; ++$attempt) {
+            $hash = hash('sha256', $seed . "\0" . $attempt);
+            $id = strtoupper(substr(str_pad(base_convert(substr($hash, 0, 10), 16, 36), 6, '0', STR_PAD_LEFT), -6));
+            if (!isset($usedIds[$id])) {
+                $usedIds[$id] = true;
+                return $id;
+            }
+        }
+    }
+
+    private function withLock(callable $callback): mixed
+    {
+        $lockPath = $this->bookingsPath . '.lock';
+        while (true) {
+            $handle = fopen($lockPath, 'c');
+            if ($handle === false) {
+                throw new \RuntimeException("Cannot open booking lock '$lockPath'");
+            }
+            try {
+                if (!flock($handle, LOCK_EX)) {
+                    throw new \RuntimeException("Cannot acquire booking lock '$lockPath'");
+                }
+
+                // Wartende Prozesse können noch einen bereits gelöschten Inode halten.
+                clearstatcache(true, $lockPath);
+                $opened = fstat($handle);
+                $current = @stat($lockPath);
+                if ($opened === false) {
+                    throw new \RuntimeException("Cannot stat booking lock '$lockPath'");
+                }
+                if ($current === false || $opened['dev'] !== $current['dev']
+                    || $opened['ino'] !== $current['ino']) {
+                    continue;
+                }
+
+                try {
+                    return $callback();
+                } finally {
+                    // Erst nach Ende der Verarbeitung und noch unter exklusivem Lock löschen.
+                    unlink($lockPath);
+                }
+            } finally {
+                fclose($handle);
+            }
+        }
+    }
+}
