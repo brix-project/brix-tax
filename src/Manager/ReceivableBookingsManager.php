@@ -99,6 +99,17 @@ final class ReceivableBookingsManager
     }
 
     /** @return list<int> Startpositionen im normalisierten Verwendungszweck. */
+    private function invoiceReferenceOffsets(string $rawReference, string $reference, string $number, string $needle): array
+    {
+        if (preg_match('/\AX-[0-9]+\z/i', $number) === 1
+            && preg_match_all('/' . preg_quote($number, '/') . '(?= |\z)/i', $rawReference, $hits, PREG_OFFSET_CAPTURE) > 0) {
+            // Use normalized offsets so overlap checks also work with fallback matches.
+            return array_map(fn (array $hit): int => strlen($this->normalizedReference(substr($rawReference, 0, $hit[1]))), $hits[0]);
+        }
+        return $this->referenceOffsets($reference, $needle);
+    }
+
+    /** @return list<int> Startpositionen im normalisierten Verwendungszweck. */
     private function referenceOffsets(string $reference, string $needle): array
     {
         // X-1234 darf nicht auf die längere Nummer X-12345 matchen.
@@ -147,7 +158,7 @@ final class ReceivableBookingsManager
                         || $invoiceDate === false || $invoiceDate > $date) {
                         continue;
                     }
-                    $offsets = $this->referenceOffsets($reference, $needle);
+                    $offsets = $this->invoiceReferenceOffsets($payment->references, $reference, $number, $needle);
                     if ($offsets === []) {
                         continue;
                     }

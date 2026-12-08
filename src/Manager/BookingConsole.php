@@ -41,7 +41,7 @@ final class BookingConsole
                 . 'No tool can save bookings. Never claim that a proposal has been committed. '
                 . 'The application, not the AI, handles final approval.',
             ),
-        ], options: ['max_callback_rounds' => 20]);
+        ], options: ['model' => 'gpt-6.2-sol', 'max_callback_rounds' => 20]);
         $context->addToolSet($tools);
         $instruction = 'Search for reliable payment matches for the selected invoice. '
             . 'Do not use internal accounts. Show a proposal or explain why none can be made.';
