@@ -241,6 +241,20 @@ try {
 
     // Toolset-Suche ohne Provider-Call; AND/OR und offene Teilzahlungen.
     $tools = new BookingToolSet($manager, 'X-1004');
+    $recoverable = false;
+    try {
+        $tools->searchPayments('', '', "[\"/Muster\nfirma/i\"]", true, true, 0, 0);
+    } catch (\Phore\AiHarness\ToolType\RecoverableToolException $error) {
+        $recoverable = $error->getPrevious() instanceof \JsonException;
+    }
+    checkReceivable($recoverable, 'Malformed search JSON did not produce a recoverable tool error');
+    $recoverable = false;
+    try {
+        $tools->searchPayments('', '', '["/Muster/i","/[/"]', true, true, 0, 0);
+    } catch (\Phore\AiHarness\ToolType\RecoverableToolException $error) {
+        $recoverable = str_contains($error->getMessage(), 'patternsJson[1]');
+    }
+    checkReceivable($recoverable, 'Invalid PCRE did not identify the failing pattern in a recoverable tool error');
     $search = json_decode($tools->searchPayments(
         '2026-01-01', '2026-01-31', '["/Musterfirma/i","/X-1003/i"]', true, true, 0, 0,
     ), true, flags: JSON_THROW_ON_ERROR);
@@ -452,18 +466,17 @@ try {
     $capture = new class {
         public array $received = [];
 
-        public function autobuchung(?string $invId, ?string $year, array $argv): void
+        public function autobuchung(?string $year, array $argv): void
         {
-            $this->received = [$invId, $year, $argv];
+            $this->received = [$year, $argv];
         }
     };
     foreach ([
-        [[], [null, null, []]],
-        [['--year', '2026'], [null, '2026', []]],
-        [['--year=2026'], [null, '2026', []]],
-        [['--invId', 'X-12345'], ['X-12345', null, []]],
-        [['--invId', '2026'], ['2026', null, []]],
-        [['2026'], [null, null, ['2026']]],
+        [[], [null, []]],
+        [['--year', '2026'], ['2026', []]],
+        [['--year=2026'], ['2026', []]],
+        [['X-12345'], [null, ['X-12345']]],
+        [['2026'], [null, ['2026']]],
     ] as [$options, $expected]) {
         $arguments = [];
         $command->dispatch($options, $arguments, $capture);
@@ -471,11 +484,12 @@ try {
     }
     // Ungültige Selektoren müssen vor Zugriff auf die Buchhaltungsdaten abgewiesen werden.
     $tax = (new ReflectionClass(Tax::class))->newInstanceWithoutConstructor();
-    expectInvalidReceivable(fn () => $tax->autobuchung(argv: ['2026']), 'Bare year accepted');
-    expectInvalidReceivable(fn () => $tax->autobuchung(invId: '2026', year: '2026'), 'Combined filters accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(), 'Missing selector accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(argv: ['X-1', 'X-2']), 'Multiple invoice selectors accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(year: '2026', argv: ['X-1']), 'Combined filters accepted');
     expectInvalidReceivable(fn () => $tax->autobuchung(year: '26'), 'Invalid year accepted');
     expectInvalidReceivable(fn () => $tax->autobuchung(year: ''), 'Empty year accepted');
-    expectInvalidReceivable(fn () => $tax->autobuchung(invId: ''), 'Empty invoice selector accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(argv: ['']), 'Empty invoice selector accepted');
 
     // Sammelmodus: Jahresfilter der Zahlungsliste, kein Dialog ohne Änderung.
     $makeInvoice('X-BATCH-NONE', 200.00, '2090-01-01');

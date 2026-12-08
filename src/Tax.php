@@ -223,19 +223,17 @@ class Tax extends AbstractBrixCommand
     }
 
     /** Alle offenen Rechnungen, ein Rechnungsjahr oder eine einzelne Rechnung prüfen. */
-    public function autobuchung(?string $invId = null, ?string $year = null, array $argv = []): void
+    public function autobuchung(?string $year = null, array $argv = []): void
     {
-        if ($argv !== []) {
-            throw new \InvalidArgumentException('autobuchung accepts only --invId or --year, not positional arguments.');
+        if (count($argv) !== ($year === null ? 1 : 0)) {
+            throw new \InvalidArgumentException('autobuchung: specify exactly one invoice number or --year YYYY.');
         }
-        if ($invId !== null && $year !== null) {
-            throw new \InvalidArgumentException('autobuchung: --invId and --year are mutually exclusive.');
-        }
+        $invId = $argv[0] ?? null;
         if ($year !== null && preg_match('/^[1-9][0-9]{3}$/D', $year) !== 1) {
             throw new \InvalidArgumentException("autobuchung: invalid --year '$year'; expected a four-digit year.");
         }
         if ($invId !== null && trim($invId) === '') {
-            throw new \InvalidArgumentException('autobuchung: --invId must not be empty.');
+            throw new \InvalidArgumentException('autobuchung: invoice number must not be empty.');
         }
 
         $this->assertUpgraded();

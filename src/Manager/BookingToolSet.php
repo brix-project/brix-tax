@@ -132,13 +132,22 @@ final class BookingToolSet implements AiToolSet
         int $offset,
     ): string {
         $amountCents = BookingsTable::parseAmountCents($amount);
-        $patterns = json_decode($patternsJson, true, flags: JSON_THROW_ON_ERROR);
+        try {
+            $patterns = json_decode($patternsJson, true, flags: JSON_THROW_ON_ERROR);
+        } catch (\JsonException $error) {
+            throw new \Phore\AiHarness\ToolType\RecoverableToolException(
+                'No search performed. Retry with patternsJson as a valid JSON array string of PCRE expressions; escape control characters and backslashes as required by JSON.',
+                previous: $error,
+            );
+        }
         if (!is_array($patterns) || !array_is_list($patterns) || count($patterns) > 20) {
             throw new \InvalidArgumentException('patternsJson must be an array of up to 20 PCRE expressions');
         }
-        foreach ($patterns as $pattern) {
+        foreach ($patterns as $index => $pattern) {
             if (!is_string($pattern) || @preg_match($pattern, '') === false) {
-                throw new \InvalidArgumentException('Invalid PCRE search expression');
+                throw new \Phore\AiHarness\ToolType\RecoverableToolException(
+                    "No search performed. Retry with patternsJson[$index] (zero-based) as a valid PHP PCRE string with delimiters, for example /invoice/i.",
+                );
             }
         }
         $from = $this->parseDateFilter($fromDate);
