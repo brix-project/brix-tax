@@ -17,15 +17,18 @@ enthalten keine Zahlungszuordnungen.
 brix tax scan
 brix tax payments_scan
 brix tax bookings_scan
-brix tax bookings_scan --direction inbound
-brix tax bookings_scan --direction outbound
+brix tax bookings_scan inbound
+brix tax bookings_scan outbound
 ```
 
 Der Belegscan liest und schreibt keine Payments oder Buchungstabellen.
 Der Buchungsscan verarbeitet standardmäßig beide Richtungen getrennt.
+Alternativ ist `--direction inbound|outbound` zulässig. Mehrdeutige
+Referenzen, die zu beiden Richtungen passen, bleiben unzugeordnet.
 `--reconnect` baut automatische Zuordnungen neu auf; manuelle bleiben
 erhalten. Fremdwährungszuordnungen bleiben bis zu einer separaten
-Umstellung in den Legacy-Spalten von `payments.csv`.
+Umstellung in den Legacy-Spalten von `payments.csv`. EUR-Eingangsbelege
+mit solchen Links sind von neuen automatischen Buchungen ausgeschlossen.
 
 ### Einmaliges Upgrade
 

@@ -206,12 +206,16 @@ class Tax extends AbstractBrixCommand
     }
 
     /** Zahlungszuordnungen ohne Belegscan aufbauen; optional nur eine Richtung. */
-    public function bookings_scan(bool $reconnect = false, string $direction = 'both'): void
+    public function bookings_scan(bool $reconnect = false, ?string $direction = null, array $argv = []): void
     {
-        $this->assertUpgraded();
+        if (count($argv) > 1 || ($argv !== [] && $direction !== null)) {
+            throw new \InvalidArgumentException('bookings_scan: specify at most one direction.');
+        }
+        $direction ??= $argv[0] ?? 'both';
         if (!in_array($direction, ['both', 'inbound', 'outbound'], true)) {
             throw new \InvalidArgumentException("Invalid booking direction '$direction'");
         }
+        $this->assertUpgraded();
         foreach ($direction === 'both' ? ['inbound', 'outbound'] : [$direction] as $scope) {
             $label = strtoupper($scope);
             $manager = $this->receivables()->forDirection($scope);

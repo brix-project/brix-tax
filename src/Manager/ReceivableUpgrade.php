@@ -83,8 +83,8 @@ final class ReceivableUpgrade
             }
         }
 
-        // Raw CSV: Legacy-Spalten, Eingangsrechnungen, Fremdwährungen und
-        // alle anderen Spalten/Werte bleiben unverändert erhalten.
+        // Raw CSV: Fremdwährungslinks und fremde Spalten bleiben unverändert.
+        // EUR-Eingangslinks werden in die Buchungstabelle übernommen.
         [$count, $unresolved] = $this->clearPaymentLinks(
             $outboundFiles, $protectedFiles, $outboundIds, $protectedIds, $inboundFiles,
         );
@@ -154,7 +154,8 @@ final class ReceivableUpgrade
                         }
                     } else {
                         for ($attempt = 0; ; ++$attempt) {
-                            $bookingId = strtoupper(substr(hash('sha256', $file . "\0" . $id . "\0" . $attempt), 0, 6));
+                            $hash = hash('sha256', $file . "\0" . $id . "\0" . $attempt);
+                            $bookingId = strtoupper(substr(str_pad(base_convert(substr($hash, 0, 10), 16, 36), 6, '0', STR_PAD_LEFT), -6));
                             if (!isset($usedIds[$bookingId])) {
                                 break;
                             }

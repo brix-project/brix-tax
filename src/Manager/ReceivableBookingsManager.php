@@ -68,7 +68,7 @@ final class ReceivableBookingsManager
     public function document(string $invoiceNumber): T_TaxMeta
     {
         return $this->documents()[$invoiceNumber]
-            ?? throw new \InvalidArgumentException("EUR outbound invoice '$invoiceNumber' not found");
+            ?? throw new \InvalidArgumentException("EUR {$this->direction} invoice '$invoiceNumber' not found");
     }
 
     /** Vorschau ohne Schreibzugriff; cancel() prüft unter Lock erneut. */
@@ -326,6 +326,8 @@ final class ReceivableBookingsManager
     {
         return $this->withLock(function () use ($reconnect): array {
             $documents = $this->documents();
+            $other = $this->forDirection($this->direction === 'inbound' ? 'outbound' : 'inbound');
+            $otherDocuments = $other->documents();
             $bookings = $this->bookings();
             $snapshot = static function (BookingsTable $table): array {
                 $rows = [];
@@ -343,20 +345,30 @@ final class ReceivableBookingsManager
                 return $rows;
             };
             $before = $snapshot($bookings);
-            if ($reconnect) {
-                $bookings->removeAutomatic();
-            }
             $warnings = [];
             $unmatched = 0;
-            $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
             $payments = $this->payments();
+            $foreignLegacy = [];
             if ($this->direction === 'inbound') {
                 foreach ($payments->getGenerator() as $payment) {
-                    if ($payment->currency === 'EUR' && isset($documents[$payment->invoiceFile])) {
+                    if (!isset($documents[$payment->invoiceFile])) {
+                        continue;
+                    }
+                    if ($payment->currency === 'EUR') {
                         throw new \RuntimeException("Legacy inbound payment '{$payment->paymentId}': run brix tax upgrade");
+                    }
+                    $foreignLegacy[$payment->invoiceFile] = true;
+                    $warnings[] = "{$payment->paymentId}: legacy foreign-currency assignment for {$payment->invoiceFile}; excluded from matching.";
+                }
+            }
+            if ($reconnect) {
+                foreach ($bookings->getData() as $row) {
+                    if ($row->origin === BookingEntity::AUTOMATIC && !isset($foreignLegacy[$row->invoiceFile])) {
+                        $bookings->removeObject($row);
                     }
                 }
             }
+            $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
             $this->assertStoredAssignments($documents, $bookings, $payments);
             $available = $payments->getUnassignedPayments($bookings);
             usort($available, static fn (array $a, array $b): int =>
@@ -405,6 +417,11 @@ final class ReceivableBookingsManager
                         $warnings[] = "{$payment->paymentId}: Stornoreferenz $number.";
                         continue 2;
                     }
+                    // Fremdwährungs-Legacy-Links nicht durch zusätzliche EUR-Zuordnungen verändern.
+                    if (isset($foreignLegacy[$key])) {
+                        $warnings[] = "{$payment->paymentId}: invoice '$key' has a foreign-currency legacy assignment.";
+                        continue 2;
+                    }
                     // Nur offene Rechnungen passender Zahlungsrichtung automatisch buchen.
                     $total = $this->invoiceBankCents($meta);
                     $open = $total - $bookings->invoiceCents($key);
@@ -416,6 +433,23 @@ final class ReceivableBookingsManager
                 if ($matches === []) {
                     ++$unmatched;
                     continue;
+                }
+                // Derselbe Verwendungszweck darf nicht anhand der Scan-Reihenfolge
+                // einer von zwei passenden Rechnungsrichtungen zugeordnet werden.
+                foreach ($otherDocuments as $otherMeta) {
+                    $otherNumber = (string) $otherMeta->invoiceNumber;
+                    $needle = $this->normalizedReference($otherNumber);
+                    $otherDate = strtotime($otherMeta->invoiceDate);
+                    $otherTotal = $other->invoiceBankCents($otherMeta);
+                    if (strlen(trim($otherNumber)) < 4 || $needle === ''
+                        || $otherDate === false || $otherDate > $date
+                        || !(($remaining > 0 && $otherTotal > 0) || ($remaining < 0 && $otherTotal < 0))) {
+                        continue;
+                    }
+                    if ($this->invoiceReferenceOffsets($payment->references, $reference, $otherNumber, $needle) !== []) {
+                        $warnings[] = "{$payment->paymentId}: ambiguous reference across inbound/outbound invoices ($otherNumber).";
+                        continue 2;
+                    }
                 }
                 if (count($matches) > 1 && abs(array_sum($matches)) > abs($remaining)) {
                     $warnings[] = "{$payment->paymentId}: Sammelzahlung deckt die offenen Beträge nicht vollständig.";

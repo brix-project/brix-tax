@@ -46,10 +46,15 @@ class InboundPaymentsManager
                 'Amount Paid' => 0,
                 'Payment Date' => '',
             ];
-            if ($data->invoiceCurrency === 'EUR') {
-                if ($direction === 'inbound' && isset($legacyPayments[$data->file])) {
-                    throw new \RuntimeException("Legacy inbound invoice '{$data->file}': run brix tax upgrade");
+            $legacy = $legacyPayments[$data->file] ?? [];
+            if ($data->invoiceCurrency === 'EUR' && $direction === 'inbound') {
+                foreach ($legacy as $payment) {
+                    if ($payment->currency === 'EUR') {
+                        throw new \RuntimeException("Legacy inbound invoice '{$data->file}': run brix tax upgrade");
+                    }
                 }
+            }
+            if ($data->invoiceCurrency === 'EUR' && $legacy === []) {
                 $balance = $manager->balance($data, $bookings);
                 if ($onlyOpen && ($balance['remainingCents'] <= 0 || $balance['totalCents'] <= 0
                     || strtolower((string) $data->type) === 'credit note')) {
@@ -57,13 +62,22 @@ class InboundPaymentsManager
                 }
                 $ret['Amount Paid'] = $direction === 'inbound' ? $balance['bankCents'] / 100.0 : $balance['bankCents'] / 100;
                 $ret['Payment Date'] = $balance['lastPaymentDate'];
-                $ret['Internal Amount'] = $balance['internalCents'] / 100;
-                $ret['Amount Settled'] = $balance['settledCents'] / 100;
                 $ret['Open'] = $balance['remainingCents'] / 100;
-                $ret['Status'] = $balance['status'];
+                if ($direction === 'outbound') {
+                    $ret['Internal Amount'] = $balance['internalCents'] / 100;
+                    $ret['Amount Settled'] = $balance['settledCents'] / 100;
+                    $ret['Status'] = $balance['status'];
+                }
             } else {
+                // Fremdwährungsbelege behalten die bisherige Darstellung ohne
+                // Umrechnung; bereits migrierte EUR-Zahlungen gehen nicht verloren.
                 $paidCents = 0;
-                foreach ($legacyPayments[$data->file] ?? [] as $payment) {
+                if ($data->invoiceCurrency === 'EUR') {
+                    $balance = $manager->balance($data, $bookings);
+                    $paidCents = $balance['bankCents'];
+                    $ret['Payment Date'] = $balance['lastPaymentDate'];
+                }
+                foreach ($legacy as $payment) {
                     $paidCents += BookingsTable::cents($payment->amount);
                     if ($ret['Payment Date'] === ''
                         || strtotime($payment->date) > strtotime($ret['Payment Date'])) {
