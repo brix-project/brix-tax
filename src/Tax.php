@@ -213,11 +213,19 @@ class Tax extends AbstractBrixCommand
         Out::TextSuccess("Rebuilt $count automatic outbound bookings.");
     }
 
-    /** AI-gestützte manuelle Zuordnung mit expliziter Terminal-Freigabe. */
-    public function autobuchung(string $invoiceNumber): void
+    /** Alle offenen Rechnungen, ein Rechnungsjahr oder eine einzelne Rechnung prüfen. */
+    public function autobuchung(string $invoiceNumber = ''): void
     {
         $this->assertUpgraded();
-        (new BookingConsole($this->receivables()))->run($invoiceNumber);
+        $manager = $this->receivables();
+        $console = new BookingConsole($manager);
+        if ($invoiceNumber === '' || preg_match('/^[0-9]{4}$/D', $invoiceNumber) === 1) {
+            $year = $invoiceNumber === '' ? null : $invoiceNumber;
+            $list = new InboundPaymentsManager($this->scanDir, $manager);
+            $console->runBatch($list->getList('outbound', $year, onlyOpen: true), $year);
+            return;
+        }
+        $console->run($invoiceNumber);
     }
 
     /** Storno einer unbezahlten EUR-Ausgangsrechnung mit Pflichtgrund. */
