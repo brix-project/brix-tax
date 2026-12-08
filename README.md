@@ -98,6 +98,8 @@ Im interaktiven Terminal:
   Vorschlag speichern. Ohne gültigen Vorschlag wird nichts geschrieben.
 - `/storno Auftrag zurückgezogen` — Storno vorschauen; Enter bestätigt,
   jede andere Eingabe oder EOF bricht ohne Speicherung ab.
+- `/keep-open` — automatisch vorgeschlagene Kleinbetragsausbuchung
+  entfernen; nur die Zahlung nach erneuter Bestätigung buchen.
 - `/abort` oder EOF (Ctrl-D) — abbrechen, ohne zu speichern.
 
 Für jede weitere Revision mit Forderungsausfall muss `/bad-debt` erneut
@@ -112,7 +114,7 @@ Zahlungsreste gegen den aktuellen Stand erneut geprüft.
 | bookingId | Eindeutige sechsstellige alphanumerische Buchungs-ID |
 | invoiceNumber | Rechnungsnummer der Ausgangsrechnung |
 | paymentId | ID einer Banktransaktion; leer bei internem Konto |
-| internalAccount | `ROUNDING` oder `BAD_DEBT`; leer bei Banktransaktion |
+| internalAccount | `ROUNDING`, `BAD_DEBT` oder `PAYMENT_DIFFERENCE`; leer bei Banktransaktion |
 | amount | Vorzeichenbehafteter EUR-Betrag mit zwei Nachkommastellen (z. B. `39.98`) |
 | bookingDate | Zahlungsdatum bzw. Datum der internen Buchung |
 | origin | `automatic` oder `manual` |
@@ -132,7 +134,7 @@ Mehrere Zeilen können dieselbe Rechnung oder dieselbe Zahlung referenzieren.
 Rückzahlungen werden mit negativem Betrag gebucht. Die Automatik verteilt
 eindeutig referenzierte Sammelzahlungen, wenn die offenen Rechnungen
 vollständig abgedeckt werden können. Mehrdeutige Teil-Sammelzahlungen werden
-nicht geraten. `BAD_DEBT` und `ROUNDING` werden nicht automatisch gebucht.
+nicht geraten. Interne Konten werden nicht durch `bookings_scan` gebucht.
 
 Bei jedem neuen automatischen Lauf werden nur `automatic`-Zeilen neu
 aufgebaut. `manual`-Zeilen bleiben erhalten. Die vollständige CSV wird
@@ -147,6 +149,33 @@ Stornos werden ausschließlich in den Belegmetadaten gespeichert.
 
 Die spätere Eingangsrechnungs-Tabelle `buchung_eingangsrechnungen.csv`
 ist nicht Bestandteil dieser Implementierung.
+
+## Kleinbetragsausbuchung
+
+`autobuchung` ergänzt eine eindeutige Bank-Teilzahlung (auch bereits
+zugeordnete Zahlungen) um `PAYMENT_DIFFERENCE`, wenn der offene Rest
+positiv, kleiner als 5 % des ursprünglichen Rechnungsbetrags und maximal
+10 EUR ist. Beispiel: 1.000 EUR Rechnung, 990 EUR Bankzahlung, 10 EUR
+Ausbuchung. Der PHP-Code berechnet den Betrag centgenau; die AI darf
+dieses Konto nicht selbst vorschlagen. Erst Enter speichert die
+angezeigte Buchung. Mit `/keep-open` kann der Rest offen bleiben.
+Keine Ausbuchung ohne Bankzahlung, bei Rückzahlungen, Gutschriften oder
+in Kombination mit anderen internen Konten.
+
+Bei einer Nachzahlung bleibt diese zunächst unzugeordnet. Die
+Kleinbetragsausbuchung kann mit einer negativen Gegenbuchung
+zurückgenommen werden; anschließend die Zahlung neu zuordnen:
+
+```bash
+brix tax undo_payment_difference X-12345 "Nachzahlung"
+brix tax autobuchung X-12345
+```
+
+Der normale Zeitraumexport enthält `zahlungsdifferenzen.csv` mit
+Buchungs-ID, Rechnungsnummer, Buchungsdatum, Konto, Betrag und Grund.
+Ausbuchungen sind positiv, Rücknahmen negativ. Rechnungs-YAML,
+Originalbeleg, Bankdaten und Steuerjournal bleiben unverändert;
+die steuerliche Einordnung erfolgt durch den Steuerberater.
 
 ## Ausgangsrechnung stornieren
 

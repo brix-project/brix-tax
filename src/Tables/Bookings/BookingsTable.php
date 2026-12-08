@@ -22,7 +22,9 @@ final class BookingsTable extends CSVEntityTable
                 || !in_array($row->origin, [BookingEntity::AUTOMATIC, BookingEntity::MANUAL], true)
                 || ($row->paymentId === '') === ($row->internalAccount === '')
                 || ($row->internalAccount !== '' && !in_array(
-                    $row->internalAccount, [BookingEntity::ROUNDING, BookingEntity::BAD_DEBT], true,
+                    $row->internalAccount, [
+                        BookingEntity::ROUNDING, BookingEntity::BAD_DEBT, BookingEntity::PAYMENT_DIFFERENCE,
+                    ], true,
                 ))
                 || ($row->origin === BookingEntity::AUTOMATIC && $row->internalAccount !== '')) {
                 throw new \RuntimeException("Invalid booking '{$row->bookingId}' in '$filePath'");

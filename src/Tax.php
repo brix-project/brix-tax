@@ -154,6 +154,10 @@ class Tax extends AbstractBrixCommand
         $exportDir = $this->brixEnv->rootDir->withRelativePath($this->config->export_dir)->withRelativePath("{$from}__{$to}")->assertDirectory(true);
         $scanManager = new DocumentsManager($this->brixEnv, $this->accountsSuppliersTable);
         $scanManager->createExport($exportDir, $from, $to);
+        $exportDir->withFileName('zahlungsdifferenzen.csv')->set_csv(
+            $this->receivables()->paymentDifferenceExport($from, $to),
+            ['bookingId', 'invoiceNumber', 'bookingDate', 'internalAccount', 'amount', 'comment'],
+        );
         
         $journalManager = $scanManager->getJournalManager($from, $to);
         
@@ -222,6 +226,14 @@ class Tax extends AbstractBrixCommand
         $this->assertUpgraded();
         $this->receivables()->cancel($invoiceNumber, $reason);
         Out::TextSuccess("Rechnung $invoiceNumber storniert.");
+    }
+
+    /** Rücknahme einer Kleinbetragsausbuchung mit Pflichtgrund; danach Zahlung neu zuordnen. */
+    public function undo_payment_difference(string $invoiceNumber, string $reason): void
+    {
+        $this->assertUpgraded();
+        $this->receivables()->undoPaymentDifference($invoiceNumber, $reason);
+        Out::TextSuccess("Zahlungsdifferenz für $invoiceNumber zurückgenommen.");
     }
 
     public function unassigned_payments(): void

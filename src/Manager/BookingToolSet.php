@@ -106,6 +106,7 @@ final class BookingToolSet implements AiToolSet
     {
         return $this->json([
             BookingEntity::ROUNDING => 'Minor rounding differences; reason required.',
+            BookingEntity::PAYMENT_DIFFERENCE => 'Application-generated preview only; do not propose this account yourself.',
             BookingEntity::BAD_DEBT => $this->allowBadDebt
                 ? 'Explicitly authorized for this turn; reason required.'
                 : 'Not authorized. Do not propose this account.',
@@ -207,6 +208,11 @@ final class BookingToolSet implements AiToolSet
         $rows = json_decode($proposalJson, true, flags: JSON_THROW_ON_ERROR);
         if (!is_array($rows) || !array_is_list($rows)) {
             throw new \InvalidArgumentException('Booking proposal must be a JSON array');
+        }
+        foreach ($rows as $row) {
+            if (is_array($row) && ($row['internalAccount'] ?? '') === BookingEntity::PAYMENT_DIFFERENCE) {
+                throw new \InvalidArgumentException('PAYMENT_DIFFERENCE is calculated by the application, not the AI');
+            }
         }
         $validated = $this->manager->validateManualProposal(
             $this->invoiceNumber, $rows, $this->allowBadDebt,
