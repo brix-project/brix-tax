@@ -187,7 +187,7 @@ final class BookingToolSet implements AiToolSet
             if ($patterns !== [] && ($matchAll ? $matched !== count($patterns) : $matched === 0)) {
                 continue;
             }
-            $matches[] = $this->paymentInfo($payment, $bookings);
+            $matches[] = $this->paymentInfo($payment, $bookings, $payments);
         }
         $limit = 50;
         return $this->json([
@@ -200,11 +200,12 @@ final class BookingToolSet implements AiToolSet
     public function getPayment(string $paymentId): string
     {
         $bookings = $this->manager->bookings();
-        foreach ($this->manager->payments()->getGenerator() as $payment) {
+        $payments = $this->manager->payments();
+        foreach ($payments->getGenerator() as $payment) {
             if ($payment->paymentId === $paymentId && $payment->currency === 'EUR') {
                 return $this->json([
-                    ...$this->paymentInfo($payment, $bookings),
-                    'bookings' => $bookings->query(['paymentId' => $paymentId]),
+                    ...$this->paymentInfo($payment, $bookings, $payments),
+                    'bookings' => $payments->assignments($bookings, $paymentId),
                 ]);
             }
         }
@@ -233,11 +234,11 @@ final class BookingToolSet implements AiToolSet
         ]);
     }
 
-    private function paymentInfo(PaymentsEntity $payment, BookingsTable $bookings): array
+    private function paymentInfo(PaymentsEntity $payment, BookingsTable $bookings, \Brix\Tax\Tables\Payments\PaymentsTable $payments): array
     {
         $total = BookingsTable::cents($payment->amount);
         $assigned = $payment->invoiceFile !== ''
-            ? $total : $bookings->paymentCents((string) $payment->paymentId);
+            ? $total : $payments->assignedCents($bookings, (string) $payment->paymentId);
         return [
             'paymentId' => $payment->paymentId,
             'date' => $payment->date,

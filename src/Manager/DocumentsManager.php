@@ -4,9 +4,6 @@ namespace Brix\Tax\Manager;
 use Brix\Core\Type\BrixEnv;
 use Brix\Tax\Tables\AccountsSuppliers\AccountsSuppliersEntity;
 use Brix\Tax\Tables\AccountsSuppliers\AccountsSuppliersTable;
-use Brix\Tax\Tables\Bookings\BookingsTable;
-use Brix\Tax\Tables\Payments\PaymentsEntity;
-use Brix\Tax\Tables\Payments\PaymentsTable;
 use Brix\Tax\Type\T_TaxConfig;
 use Brix\Tax\Type\T_TaxMeta;
 use Lack\Keystore\KeyStore;
@@ -24,9 +21,6 @@ class DocumentsManager
     private PhoreDirectory $documentsDir;
     private DocfusionClient $docfusionClient;
     private T_TaxConfig $config;
-    private PaymentsTable $paymentsTable;
-    private ReceivableBookingsManager $receivables;
-    private ?BookingsTable $outboundBookings = null;
 
     public function __construct(
         private BrixEnv $brixEnv,
@@ -37,12 +31,6 @@ class DocumentsManager
         $this->config = $this->brixEnv->brixConfig->get("tax", T_TaxConfig::class);
         $this->docfusionClient = new DocfusionClient(KeyStore::Get()->getAccessKey("docfusion_subscription"), KeyStore::Get()->getAccessKey("docfusion"));
         $this->documentsDir = $this->brixEnv->rootDir->withRelativePath($this->config->documents_dir)->assertDirectory(true);
-        $this->paymentsTable = new PaymentsTable(PaymentsEntity::class, $this->brixEnv->rootDir->withFileName("payments.csv")->touch());
-        $this->receivables = new ReceivableBookingsManager(
-            $this->documentsDir,
-            (string) $this->brixEnv->rootDir->withFileName('payments.csv'),
-            (string) $this->brixEnv->rootDir->withFileName(BookingsTable::FILE_NAME),
-        );
     }
 
 
@@ -55,52 +43,6 @@ class DocumentsManager
                 continue;
             }
             $this->removeEmptyDirectories($dir);
-        }
-    }
-
-
-    private function idGen(string $input) :string {
-        return strtoupper(preg_replace('/[\s\-_.\/]/', '', $input));
-    }
-
-
-    private function connectPayments(T_TaxMeta $meta): void
-    {
-        if ($meta->direction !== 'inbound') {
-            return;
-        }
-        foreach ($this->paymentsTable->getGenerator() as $curPayment) {
-            /* @var $curPayment PaymentsEntity */
-            if (($this->outboundBookings?->paymentCents((string) $curPayment->paymentId) ?? 0) !== 0) {
-                continue;
-            }
-            if ($curPayment->date < $meta->invoiceDate) {
-                continue;
-            }
-            if (strlen(trim ($meta->invoiceNumber)) < 4)
-                continue; // Invoice number too short
-
-            if ($meta->direction === "inbound" && $curPayment->amount > 0)
-                continue;
-
-            if ($meta->direction === "outbound" && $curPayment->amount < 0)
-                continue;
-
-
-
-            if (strpos($this->idGen($curPayment->references), $this->idGen($meta->invoiceNumber)) === false)
-                continue;
-
-            if ($curPayment->invoiceFile !== "" && $curPayment->invoiceFile !== $meta->file)
-                continue; // Payment assigned to another invoice
-
-            if ($curPayment->invoiceFile === "") {
-                Out::TextSuccess("New Payment found for: $meta->file: " . $curPayment->amount);
-            }
-            $curPayment->invoiceFile = $meta->file;
-            $curPayment->invoiceDiff = $curPayment->amount - $meta->invoiceTotal;
-            $this->paymentsTable->save();
-
         }
     }
 
@@ -150,9 +92,6 @@ class DocumentsManager
         phore_file($origFile)->rename($targetOrigFile);
 
         $data->file = $relTargetOrigFile;
-        if ($data->direction === 'inbound') {
-            $this->connectPayments($data);
-        }
         $yamlFile->set_yaml((array) $data);
 
         phore_file($yamlFile)->rename($targetMetaFile);
@@ -160,27 +99,7 @@ class DocumentsManager
 
     }
 
-    public function scan(bool $resetConnections = false) {
-
-        $this->outboundBookings = $this->receivables->bookings();
-        if ($resetConnections) {
-            Out::TextWarning("Resetting inbound legacy connections.");
-            $inboundFiles = [];
-            foreach ($this->documentsDir->genWalk('*.tax.yml', true) as $file) {
-                $meta = phore_file($file)->get_yaml(T_TaxMeta::class);
-                if ($meta->senderVatNumber !== $this->config->my_vat_id) {
-                    $inboundFiles[$meta->file] = true;
-                }
-            }
-            foreach ($this->paymentsTable->getGenerator() as $curPayment) {
-                if (isset($inboundFiles[$curPayment->invoiceFile])) {
-                    $curPayment->invoiceFile = "";
-                    $curPayment->invoiceDiff = null;
-                }
-            }
-            $this->paymentsTable->save();
-        }
-
+    public function scan() {
         Out::TextInfo("Scanning documents in: " . $this->documentsDir);
         $i = 0;
         $iNew = 0;
@@ -210,8 +129,6 @@ class DocumentsManager
         $this->accountsSuppliersTable->sort("supplierId");
         $this->accountsSuppliersTable->save();
         $this->removeEmptyDirectories($this->brixEnv->rootDir->withRelativePath($this->config->documents_dir));
-        $result = $this->receivables->scanAutomatic();
-        Out::TextSuccess(count($result['added']) . ' automatic outbound bookings added.');
     }
 
 

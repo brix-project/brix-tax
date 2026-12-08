@@ -14,20 +14,18 @@ class InboundPaymentsManager
     ) {
     }
 
-    /** Ausgangsrechnungen aus der Buchungstabelle, Eingangsrechnungen aus payments.csv. */
+    /** EUR-Zahlungsstatus aus den getrennten Buchungstabellen; Fremdwährungen weiterhin Legacy. */
     public function getList(string $direction = "outbound", ?string $year = null, bool $onlyOpen = false): array
     {
         if ($this->receivables === null) {
             throw new \LogicException('Payment list requires ReceivableBookingsManager');
         }
+        $manager = $this->receivables->forDirection($direction);
+        $bookings = $manager->bookings();
+        $documents = $direction === 'outbound' ? $manager->documents() : $this->legacyDocuments($direction);
         $legacyPayments = [];
-        if ($direction === 'outbound') {
-            $documents = $this->receivables->documents();
-            $bookings = $this->receivables->bookings();
-        } else {
-            $documents = $this->legacyDocuments($direction);
-            $bookings = null;
-            foreach ($this->receivables->payments()->getGenerator() as $payment) {
+        if ($direction === 'inbound') {
+            foreach ($manager->payments()->getGenerator() as $payment) {
                 if ($payment->invoiceFile !== '') {
                     $legacyPayments[$payment->invoiceFile][] = $payment;
                 }
@@ -48,13 +46,16 @@ class InboundPaymentsManager
                 'Amount Paid' => 0,
                 'Payment Date' => '',
             ];
-            if ($direction === 'outbound') {
-                $balance = $this->receivables->balance($data, $bookings);
+            if ($data->invoiceCurrency === 'EUR') {
+                if ($direction === 'inbound' && isset($legacyPayments[$data->file])) {
+                    throw new \RuntimeException("Legacy inbound invoice '{$data->file}': run brix tax upgrade");
+                }
+                $balance = $manager->balance($data, $bookings);
                 if ($onlyOpen && ($balance['remainingCents'] <= 0 || $balance['totalCents'] <= 0
                     || strtolower((string) $data->type) === 'credit note')) {
                     continue;
                 }
-                $ret['Amount Paid'] = $balance['bankCents'] / 100;
+                $ret['Amount Paid'] = $direction === 'inbound' ? $balance['bankCents'] / 100.0 : $balance['bankCents'] / 100;
                 $ret['Payment Date'] = $balance['lastPaymentDate'];
                 $ret['Internal Amount'] = $balance['internalCents'] / 100;
                 $ret['Amount Settled'] = $balance['settledCents'] / 100;

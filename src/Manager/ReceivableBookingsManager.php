@@ -12,7 +12,7 @@ use Brix\Tax\Type\T_TaxMeta;
 use Phore\FileSystem\PhoreDirectory;
 
 /**
- * Zahlungszuordnung für EUR-Ausgangsrechnungen, unabhängig vom Steuerjournal.
+ * Gemeinsame Zahlungszuordnung für EUR-Rechnungen, unabhängig vom Steuerjournal.
  */
 final class ReceivableBookingsManager
 {
@@ -20,7 +20,31 @@ final class ReceivableBookingsManager
         private PhoreDirectory $documentsDir,
         private string $paymentsPath,
         private string $bookingsPath,
+        private string $direction = 'outbound',
     ) {
+        if (!in_array($direction, ['inbound', 'outbound'], true)) {
+            throw new \InvalidArgumentException("Invalid booking direction '$direction'");
+        }
+    }
+
+    public function forDirection(string $direction): self
+    {
+        return new self($this->documentsDir, $this->paymentsPath, $this->bookingsPath, $direction);
+    }
+
+    private function documentKey(T_TaxMeta $meta): string
+    {
+        return $this->direction === 'inbound' ? (string) $meta->file : (string) $meta->invoiceNumber;
+    }
+
+    private function invoiceBankCents(T_TaxMeta $meta): int
+    {
+        return BookingsTable::cents($meta->invoiceTotal) * ($this->direction === 'inbound' ? -1 : 1);
+    }
+
+    private function inboundPath(): string
+    {
+        return dirname($this->bookingsPath) . '/' . BookingsTable::INBOUND_FILE_NAME;
     }
 
     /** @return array<string, T_TaxMeta> */
@@ -29,14 +53,14 @@ final class ReceivableBookingsManager
         $documents = [];
         foreach ($this->documentsDir->genWalk('*.tax.yml', true) as $file) {
             $meta = phore_file($file)->get_yaml(T_TaxMeta::class);
-            if ($meta->direction !== 'outbound' || $meta->invoiceCurrency !== 'EUR') {
+            if ($meta->direction !== $this->direction || $meta->invoiceCurrency !== 'EUR') {
                 continue;
             }
-            $number = (string) $meta->invoiceNumber;
-            if ($number === '' || isset($documents[$number])) {
-                throw new \RuntimeException("Missing or duplicate outbound invoice number '$number' in $file");
+            $key = $this->documentKey($meta);
+            if ($key === '' || (string) $meta->invoiceNumber === '' || isset($documents[$key])) {
+                throw new \RuntimeException("Missing or duplicate {$this->direction} invoice key '$key' in $file");
             }
-            $documents[$number] = $meta;
+            $documents[$key] = $meta;
         }
         return $documents;
     }
@@ -107,12 +131,17 @@ final class ReceivableBookingsManager
 
     public function bookings(): BookingsTable
     {
-        return new BookingsTable($this->bookingsPath);
+        return $this->direction === 'inbound'
+            ? new BookingsTable($this->inboundPath(), true)
+            : new BookingsTable($this->bookingsPath);
     }
 
     public function payments(): PaymentsTable
     {
-        return new PaymentsTable(PaymentsEntity::class, $this->paymentsPath);
+        $other = $this->direction === 'inbound'
+            ? new BookingsTable($this->bookingsPath)
+            : new BookingsTable($this->inboundPath(), true);
+        return new PaymentsTable(PaymentsEntity::class, $this->paymentsPath, $other);
     }
 
     /** Aktueller Ausgleich; Bankzahlungen und interne Buchungen getrennt. */
@@ -122,7 +151,7 @@ final class ReceivableBookingsManager
         $bank = 0;
         $internal = 0;
         $lastDate = '';
-        foreach ($bookings->forInvoice((string) $meta->invoiceNumber) as $row) {
+        foreach ($bookings->forInvoice($this->documentKey($meta)) as $row) {
             if ($row->paymentId !== '') {
                 $bank += BookingsTable::parseAmountCents($row->amount);
                 if ($lastDate === '' || strtotime($row->bookingDate) > strtotime($lastDate)) {
@@ -132,7 +161,7 @@ final class ReceivableBookingsManager
                 $internal += BookingsTable::parseAmountCents($row->amount);
             }
         }
-        $settled = $bank + $internal;
+        $settled = ($bank + $internal) * ($this->direction === 'inbound' ? -1 : 1);
         $remaining = $meta->cancelledAt === null ? $total - $settled : 0;
         $status = match (true) {
             $meta->cancelledAt !== null => 'cancelled',
@@ -304,6 +333,7 @@ final class ReceivableBookingsManager
                     if ($row->origin === BookingEntity::AUTOMATIC) {
                         $rows[$row->bookingId] = [
                             'invoiceNumber' => $row->invoiceNumber,
+                            'invoiceFile' => $row->invoiceFile,
                             'paymentId' => $row->paymentId,
                             'amount' => BookingsTable::formatAmount(BookingsTable::parseAmountCents($row->amount)),
                             'bookingDate' => $row->bookingDate,
@@ -320,6 +350,13 @@ final class ReceivableBookingsManager
             $unmatched = 0;
             $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
             $payments = $this->payments();
+            if ($this->direction === 'inbound') {
+                foreach ($payments->getGenerator() as $payment) {
+                    if ($payment->currency === 'EUR' && isset($documents[$payment->invoiceFile])) {
+                        throw new \RuntimeException("Legacy inbound payment '{$payment->paymentId}': run brix tax upgrade");
+                    }
+                }
+            }
             $this->assertStoredAssignments($documents, $bookings, $payments);
             $available = $payments->getUnassignedPayments($bookings);
             usort($available, static fn (array $a, array $b): int =>
@@ -337,7 +374,8 @@ final class ReceivableBookingsManager
                 if ($date === false || $payment->paymentId === null || $payment->paymentId === '') {
                     continue;
                 }
-                foreach ($documents as $meta) {
+                foreach ($documents as $key => $meta) {
+                    $key = (string) $key;
                     $number = (string) $meta->invoiceNumber;
                     $needle = $this->normalizedReference($number);
                     $invoiceDate = strtotime($meta->invoiceDate);
@@ -355,11 +393,11 @@ final class ReceivableBookingsManager
                     foreach ($offsets as $start) {
                         $end = $start + $length;
                         for ($offset = $start; $offset < $end; ++$offset) {
-                            if (isset($referenceOwners[$offset]) && $referenceOwners[$offset] !== $number) {
+                            if (isset($referenceOwners[$offset]) && $referenceOwners[$offset] !== $key) {
                                 $warnings[] = "{$payment->paymentId}: mehrdeutige Referenz ({$referenceOwners[$offset]}, $number).";
                                 continue 4; // Zahlung unverändert zur manuellen Zuordnung lassen.
                             }
-                            $referenceOwners[$offset] = $number;
+                            $referenceOwners[$offset] = $key;
                         }
                     }
                     // Zahlungen mit Stornoreferenz bleiben zur manuellen Klärung verfügbar.
@@ -368,10 +406,11 @@ final class ReceivableBookingsManager
                         continue 2;
                     }
                     // Nur offene Rechnungen passender Zahlungsrichtung automatisch buchen.
-                    $open = BookingsTable::cents($meta->invoiceTotal) - $bookings->invoiceCents($number);
-                    if (($remaining > 0 && $open > 0 && $meta->invoiceTotal > 0)
-                        || ($remaining < 0 && $open < 0 && $meta->invoiceTotal < 0)) {
-                        $matches[$number] = $open;
+                    $total = $this->invoiceBankCents($meta);
+                    $open = $total - $bookings->invoiceCents($key);
+                    if (($remaining > 0 && $open > 0 && $total > 0)
+                        || ($remaining < 0 && $open < 0 && $total < 0)) {
+                        $matches[$key] = $open;
                     }
                 }
                 if ($matches === []) {
@@ -384,16 +423,20 @@ final class ReceivableBookingsManager
                 }
                 // Bei einer Überzahlung bleibt der nicht benötigte Betrag verfügbar.
                 ksort($matches, SORT_STRING);
-                foreach ($matches as $number => $open) {
+                foreach ($matches as $key => $open) {
                     $amount = $remaining > 0 ? min($remaining, $open) : max($remaining, $open);
-                    $bookings->addObject(new BookingEntity(
-                        bookingId: $this->nextBookingId($usedIds, $number . "\0" . $payment->paymentId),
-                        invoiceNumber: (string) $number,
+                    $booking = new BookingEntity(
+                        bookingId: $this->nextBookingId($usedIds, $key . "\0" . $payment->paymentId),
+                        invoiceNumber: (string) $documents[$key]->invoiceNumber,
                         paymentId: $payment->paymentId,
                         amount: BookingsTable::formatAmount($amount),
                         bookingDate: date('Y-m-d', $date),
                         origin: BookingEntity::AUTOMATIC,
-                    ));
+                    );
+                    if ($this->direction === 'inbound') {
+                        $booking->invoiceFile = (string) $key;
+                    }
+                    $bookings->addObject($booking);
                     $remaining -= $amount;
                     ++$count;
                 }
@@ -407,7 +450,9 @@ final class ReceivableBookingsManager
             if ($added !== [] || $removed !== []) {
                 $bookings->save();
             }
-            return compact('count', 'added', 'removed', 'warnings', 'unmatched');
+            $unchanged = count($after) - count($added);
+            $invoices = count($documents);
+            return compact('count', 'added', 'removed', 'warnings', 'unmatched', 'unchanged', 'invoices');
         });
     }
 
@@ -561,8 +606,9 @@ final class ReceivableBookingsManager
             $paymentById[$payment->paymentId] = $payment;
         }
         foreach ($bookings->getGenerator() as $row) {
-            if (!isset($documents[$row->invoiceNumber])) {
-                throw new \RuntimeException("Booking '{$row->bookingId}' refers to an unknown EUR outbound invoice '{$row->invoiceNumber}'");
+            $key = $this->direction === 'inbound' ? $row->invoiceFile : $row->invoiceNumber;
+            if (!isset($documents[$key]) || (string) $documents[$key]->invoiceNumber !== $row->invoiceNumber) {
+                throw new \RuntimeException("Booking '{$row->bookingId}' refers to an unknown {$this->direction} invoice '$key'");
             }
             if ($row->paymentId === '') {
                 continue;

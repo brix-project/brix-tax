@@ -145,7 +145,7 @@ try {
         $expected[$number] = phore_file("$root/documents/$number.pdf.tax.yml")->get_yaml();
         unset($expected[$number]['payments']);
     }
-    checkReceivable($upgrade->run() === ['documents' => 3, 'payments' => 1, 'unresolved' => 0], 'Upgrade scope');
+    checkReceivable($upgrade->run() === ['documents' => 3, 'payments' => 2, 'unresolved' => 0], 'Upgrade scope');
     ReceivableUpgrade::assertUpgraded($docs);
     checkReceivable($upgrade->run() === ['documents' => 0, 'payments' => 0, 'unresolved' => 0], 'Upgrade idempotence');
     foreach ($expected as $number => $metadata) {
@@ -157,8 +157,14 @@ try {
     $manager = new ReceivableBookingsManager($docs, $paymentsPath, $bookingsPath);
     $legacy = $manager->payments();
     checkReceivable($legacy->select(['paymentId' => 'P-LEGACY'])->invoiceFile === '', 'Legacy outbound link retained');
-    checkReceivable($legacy->select(['paymentId' => 'P-INBOUND'])->invoiceFile === 'IN-1007.pdf', 'Inbound link lost');
+    checkReceivable($legacy->select(['paymentId' => 'P-INBOUND'])->invoiceFile === '', 'Inbound legacy link retained');
     checkReceivable($legacy->select(['paymentId' => 'P-FOREIGN'])->invoiceFile === 'X-USD.pdf', 'Foreign link lost');
+
+    $inboundManager = $manager->forDirection('inbound');
+    checkReceivable($inboundManager->bookings()->invoiceCents('IN-1007.pdf') === -3000, 'Inbound migration lost');
+    $inboundManager->scanAutomatic();
+    $inboundAvailable = array_column($manager->payments()->getUnassignedPayments($manager->bookings()), 'payment');
+    checkReceivable(!in_array('P-INBOUND', array_column($inboundAvailable, 'paymentId'), true), 'Migrated payment available twice');
 
     // Auch eine bereits ausgeglichene Rechnung darf keinen zweiten Treffer verdecken.
     $manager->commitManual('AX-4300', [[
@@ -234,7 +240,7 @@ try {
     $list = new InboundPaymentsManager($docs, $manager);
     $inbound = $list->getList('inbound');
     checkReceivable(count($inbound) === 1 && $inbound[0]['Amount Paid'] === -30.0
-        && $inbound[0]['Payment Date'] === '2026-01-07', 'Inbound payment not read from CSV');
+        && $inbound[0]['Payment Date'] === '2026-01-07', 'Inbound payment not read from booking CSV');
     $openInvoices = array_column($list->getOpenInvoices(), 'Invoice Id');
     sort($openInvoices);
     checkReceivable($openInvoices === ['AX-4100', 'X-0999', 'X-1004', 'X-1005', 'X-4100', 'X-4200', 'X-4300', 'X_4200'], 'Unexpected open invoice export scope');
@@ -567,6 +573,23 @@ try {
     }
     checkReceivable(count($list->getList('outbound', '2090', onlyOpen: true)) === 5,
         'Settled batch invoice still in open list');
+
+    // Eingangsrechnungen mit Teilzahlungen und getrenntem Zahlungsrest.
+    $makeInvoice('IN-NEW-123', 50, direction: 'inbound');
+    $newPayments = $manager->payments();
+    $newPayments->addObject(new PaymentsEntity(
+        'P-IN-NEW', 'BANK', '2026-01-07', -20, 'EUR', -20, 'EUR',
+        'Sender', 'DE456', 'Re IN-NEW-123',
+    ));
+    $newPayments->save();
+    $inboundScan = $inboundManager->scanAutomatic();
+    checkReceivable(count($inboundScan['added']) === 1, 'Inbound automatic booking missing');
+    $inboundBalance = $inboundManager->balance(
+        $inboundManager->document('IN-NEW-123.pdf'), $inboundManager->bookings(),
+    );
+    checkReceivable($inboundBalance['bankCents'] === -2000 && $inboundBalance['remainingCents'] === 3000,
+        'Inbound partial payment balance incorrect');
+    checkReceivable($inboundManager->scanAutomatic()['added'] === [], 'Inbound scan not idempotent');
 
     echo "ReceivableBookingsTest OK\n";
 } finally {

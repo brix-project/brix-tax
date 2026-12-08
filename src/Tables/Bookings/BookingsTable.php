@@ -10,7 +10,9 @@ final class BookingsTable extends CSVEntityTable
 {
     public const FILE_NAME = 'buchung_ausgangsrechnungen.csv';
 
-    public function __construct(string $filePath)
+    public const INBOUND_FILE_NAME = 'buchung_eingangsrechnungen.csv';
+
+    public function __construct(string $filePath, private bool $inbound = false)
     {
         parent::__construct(BookingEntity::class, $filePath);
         $this->addKeyDefinition(['bookingId']);
@@ -19,6 +21,7 @@ final class BookingsTable extends CSVEntityTable
             $amountCents = self::parseAmountCents($row->amount);
             if ($row->bookingId === '' || isset($ids[$row->bookingId])
                 || $row->invoiceNumber === '' || $amountCents === 0
+                || ($this->inbound && $row->invoiceFile === '')
                 || !in_array($row->origin, [BookingEntity::AUTOMATIC, BookingEntity::MANUAL], true)
                 || ($row->paymentId === '') === ($row->internalAccount === '')
                 || ($row->internalAccount !== '' && !in_array(
@@ -76,7 +79,7 @@ final class BookingsTable extends CSVEntityTable
     {
         return array_values(array_filter(
             $this->getData(),
-            static fn (BookingEntity $row): bool => $row->invoiceNumber === $invoiceNumber,
+            fn (BookingEntity $row): bool => ($this->inbound ? $row->invoiceFile : $row->invoiceNumber) === $invoiceNumber,
         ));
     }
 
