@@ -57,7 +57,7 @@ final class ReceivableBookingsManager
                 continue;
             }
             $key = $this->documentKey($meta);
-            if ($key === '' || (string) $meta->invoiceNumber === '' || isset($documents[$key])) {
+            if ($key === '' || isset($documents[$key])) {
                 throw new \RuntimeException("Missing or duplicate {$this->direction} invoice key '$key' in $file");
             }
             $documents[$key] = $meta;

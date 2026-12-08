@@ -50,8 +50,9 @@ try {
         string $direction = 'outbound',
         string $currency = 'EUR',
         array $legacyPayments = [],
+        ?string $file = null,
     ) use ($root): void {
-        $file = "$number.pdf";
+        $file ??= "$number.pdf";
         $meta = [
             'type' => 'invoice', 'direction' => $direction,
             'senderName' => 'Sender', 'senderVatNumber' => $direction === 'outbound' ? 'DE123' : 'DE456',
@@ -70,6 +71,8 @@ try {
     $makeInvoice('X-1001', 60);
     $makeInvoice('X-1002', 40);
     $makeInvoice('X-1003', 10);
+    $emptyCancellationFile = phore_file("$root/documents/X-1003.pdf.tax.yml");
+    $emptyCancellationFile->set_yaml(array_replace($emptyCancellationFile->get_yaml(), ['cancelledAt' => '']));
     $makeInvoice('X-1004', 50);
     $makeInvoice('X-1005', 20);
     $makeInvoice('X-1006', 30, legacyPayments: [[
@@ -576,6 +579,9 @@ try {
 
     // Eingangsrechnungen mit Teilzahlungen und getrenntem Zahlungsrest.
     $makeInvoice('IN-NEW-123', 50, direction: 'inbound');
+    $makeInvoice('', 25, direction: 'inbound', file: 'inbound-without-number.pdf');
+    checkReceivable($inboundManager->document('inbound-without-number.pdf')->invoiceNumber === '',
+        'Numberless inbound invoice could not be loaded by path');
     $newPayments = $manager->payments();
     $newPayments->addObject(new PaymentsEntity(
         'P-IN-NEW', 'BANK', '2026-01-07', -20, 'EUR', -20, 'EUR',
