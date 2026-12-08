@@ -260,10 +260,14 @@ final class ReceivableBookingsManager
     /** @return list<int> Startpositionen im normalisierten Verwendungszweck. */
     private function invoiceReferenceOffsets(string $rawReference, string $reference, string $number, string $needle): array
     {
-        if (preg_match('/\AX-[0-9]+\z/i', $number) === 1
-            && preg_match_all('/' . preg_quote($number, '/') . '(?= |\z)/i', $rawReference, $hits, PREG_OFFSET_CAPTURE) > 0) {
-            // Use normalized offsets so overlap checks also work with fallback matches.
-            return array_map(fn (array $hit): int => strlen($this->normalizedReference(substr($rawReference, 0, $hit[1]))), $hits[0]);
+        if (preg_match('/\AX-[0-9]+\z/i', $number) === 1) {
+            $separated = strtr($rawReference, './|#', '    ');
+            if (!preg_match_all('/(?<![^ ])' . preg_quote($number, '/') . '(?![^ ])/i', $separated, $hits, PREG_OFFSET_CAPTURE)) {
+                return $this->referenceOffsets($reference, $needle);
+            }
+            // Use normalized offsets so overlap checks also work with legacy matches.
+            $exact = array_map(fn (array $hit): int => strlen($this->normalizedReference(substr($rawReference, 0, $hit[1]))), $hits[0]);
+            return array_values(array_unique(array_merge($exact, $this->referenceOffsets($reference, $needle))));
         }
         return $this->referenceOffsets($reference, $needle);
     }
@@ -286,10 +290,34 @@ final class ReceivableBookingsManager
      */
     public function rebuildAutomatic(): int
     {
-        return $this->withLock(function (): int {
+        return $this->scanAutomatic(true)['count'];
+    }
+
+    public function scanAutomatic(bool $reconnect = false): array
+    {
+        return $this->withLock(function () use ($reconnect): array {
             $documents = $this->documents();
             $bookings = $this->bookings();
-            $bookings->removeAutomatic();
+            $snapshot = static function (BookingsTable $table): array {
+                $rows = [];
+                foreach ($table->getData() as $row) {
+                    if ($row->origin === BookingEntity::AUTOMATIC) {
+                        $rows[$row->bookingId] = [
+                            'invoiceNumber' => $row->invoiceNumber,
+                            'paymentId' => $row->paymentId,
+                            'amount' => BookingsTable::formatAmount(BookingsTable::parseAmountCents($row->amount)),
+                            'bookingDate' => $row->bookingDate,
+                        ];
+                    }
+                }
+                return $rows;
+            };
+            $before = $snapshot($bookings);
+            if ($reconnect) {
+                $bookings->removeAutomatic();
+            }
+            $warnings = [];
+            $unmatched = 0;
             $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
             $payments = $this->payments();
             $this->assertStoredAssignments($documents, $bookings, $payments);
@@ -328,6 +356,7 @@ final class ReceivableBookingsManager
                         $end = $start + $length;
                         for ($offset = $start; $offset < $end; ++$offset) {
                             if (isset($referenceOwners[$offset]) && $referenceOwners[$offset] !== $number) {
+                                $warnings[] = "{$payment->paymentId}: mehrdeutige Referenz ({$referenceOwners[$offset]}, $number).";
                                 continue 4; // Zahlung unverändert zur manuellen Zuordnung lassen.
                             }
                             $referenceOwners[$offset] = $number;
@@ -335,6 +364,7 @@ final class ReceivableBookingsManager
                     }
                     // Zahlungen mit Stornoreferenz bleiben zur manuellen Klärung verfügbar.
                     if ($meta->cancelledAt !== null) {
+                        $warnings[] = "{$payment->paymentId}: Stornoreferenz $number.";
                         continue 2;
                     }
                     // Nur offene Rechnungen passender Zahlungsrichtung automatisch buchen.
@@ -345,9 +375,11 @@ final class ReceivableBookingsManager
                     }
                 }
                 if ($matches === []) {
+                    ++$unmatched;
                     continue;
                 }
                 if (count($matches) > 1 && abs(array_sum($matches)) > abs($remaining)) {
+                    $warnings[] = "{$payment->paymentId}: Sammelzahlung deckt die offenen Beträge nicht vollständig.";
                     continue;
                 }
                 // Bei einer Überzahlung bleibt der nicht benötigte Betrag verfügbar.
@@ -366,8 +398,16 @@ final class ReceivableBookingsManager
                     ++$count;
                 }
             }
-            $bookings->save();
-            return $count;
+            $after = $snapshot($bookings);
+            $diff = static fn (array $left, array $right): array => array_filter(
+                $left, static fn (array $row, string $id): bool => $row !== ($right[$id] ?? null), ARRAY_FILTER_USE_BOTH,
+            );
+            $added = $diff($after, $before);
+            $removed = $diff($before, $after);
+            if ($added !== [] || $removed !== []) {
+                $bookings->save();
+            }
+            return compact('count', 'added', 'removed', 'warnings', 'unmatched');
         });
     }
 

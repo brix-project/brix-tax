@@ -206,11 +206,20 @@ class Tax extends AbstractBrixCommand
     }
 
     /** Automatische EUR-Ausgangsrechnungszuordnungen ohne erneuten Belegscan aufbauen. */
-    public function bookings_scan(): void
+    public function bookings_scan(bool $reconnect = false): void
     {
         $this->assertUpgraded();
-        $count = $this->receivables()->rebuildAutomatic();
-        Out::TextSuccess("Rebuilt $count automatic outbound bookings.");
+        $result = $this->receivables()->scanAutomatic($reconnect);
+        foreach (['removed' => 'Entfernt', 'added' => 'Hinzugefügt'] as $key => $label) {
+            foreach ($result[$key] as $row) {
+                Out::TextInfo("$label: {$row['invoiceNumber']} / {$row['paymentId']} / {$row['amount']} EUR");
+            }
+        }
+        foreach ($result['warnings'] as $warning) {
+            Out::TextDanger($warning);
+        }
+        Out::TextSuccess(count($result['added']) . ' automatische Zuordnung(en) hinzugefügt; '
+            . $result['unmatched'] . ' Zahlung(en) ohne buchbaren Treffer.');
     }
 
     /** AI-gestützte manuelle Zuordnung mit expliziter Terminal-Freigabe. */

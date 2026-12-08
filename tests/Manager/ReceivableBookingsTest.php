@@ -163,7 +163,14 @@ try {
     ]], true);
 
     // Teilzahlungen, eindeutige Sammelzahlung, Überzahlung und Legacy-Neuaufbau.
-    checkReceivable($manager->rebuildAutomatic() === 6, 'Unexpected automatic booking count');
+    $initialScan = $manager->scanAutomatic();
+    checkReceivable(count($initialScan['added']) === 6, 'Unexpected automatic booking count');
+    checkReceivable(str_contains(implode(' ', $initialScan['warnings']), 'P-AMBIG'), 'Missing bundle warning');
+    foreach ([false, true] as $reconnect) {
+        $repeat = $manager->scanAutomatic($reconnect);
+        checkReceivable($repeat['added'] === [] && $repeat['removed'] === [], 'Unchanged scan reported changes');
+        checkReceivable($repeat['count'] === ($reconnect ? 6 : 0), 'Scan mode did not control rebuild');
+    }
     $bookings = $manager->bookings();
     checkReceivable($bookings->invoiceCents('X-1000') === 9998, 'Partial payments not summed');
     checkReceivable($bookings->invoiceCents('X-1001') === 6000, 'Bundle first invoice');

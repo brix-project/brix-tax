@@ -210,8 +210,8 @@ class DocumentsManager
         $this->accountsSuppliersTable->sort("supplierId");
         $this->accountsSuppliersTable->save();
         $this->removeEmptyDirectories($this->brixEnv->rootDir->withRelativePath($this->config->documents_dir));
-        $count = $this->receivables->rebuildAutomatic();
-        Out::TextSuccess("Rebuilt $count automatic outbound bookings.");
+        $result = $this->receivables->scanAutomatic();
+        Out::TextSuccess(count($result['added']) . ' automatic outbound bookings added.');
     }
 
 
