@@ -133,9 +133,12 @@ class T_TaxMeta
     public string $description;
 
     /**
-     * Leave empty array
-     * 
-     * @var T_TaxMetaPayment[] 
+     * Legacy payment assignments. Leave empty when extracting invoice metadata.
+     * Still used for invoices outside the EUR outbound booking scope.
+     *
+     * @deprecated For EUR outbound invoices only: use
+     *             \Brix\Tax\Tables\Bookings\BookingsTable::forInvoice() instead.
+     * @var T_TaxMetaPayment[]
      */
     public array $payments = [];
 
