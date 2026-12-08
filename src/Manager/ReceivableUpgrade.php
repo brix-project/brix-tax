@@ -17,6 +17,22 @@ final class ReceivableUpgrade
     ) {
     }
 
+    /** Fail before typed document hydration if any legacy YAML key remains. */
+    public static function assertUpgraded(PhoreDirectory $documentsDir): void
+    {
+        foreach ($documentsDir->genWalk('*.tax.yml', true) as $file) {
+            $data = phore_file($file)->get_yaml();
+            if (!is_array($data)) {
+                throw new \RuntimeException("Invalid document metadata in $file");
+            }
+            if (array_key_exists('payments', $data)) {
+                throw new \RuntimeException(
+                    "Legacy payments in '$file': run brix tax upgrade before this command."
+                );
+            }
+        }
+    }
+
     /** @return array{documents: int, payments: int, unresolved: int} */
     public function run(): array
     {
@@ -51,7 +67,7 @@ final class ReceivableUpgrade
                     $protectedIds[$id] = true;
                 }
             }
-            if ($outbound && array_key_exists('payments', $data)) {
+            if (array_key_exists('payments', $data)) {
                 unset($data['payments']);
                 $documents[] = [$yaml, $data];
             }

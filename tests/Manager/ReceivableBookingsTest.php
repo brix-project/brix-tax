@@ -128,21 +128,34 @@ try {
     fclose($raw);
     CSVEntityTable::writeRowsAtomic($paymentsPath, [...$header, 'customColumn'], $rows);
 
-    // Cleanup betrifft nur Ausgangsrechnungen des neuen Scopes.
-    $inboundHash = hash_file('sha256', "$root/documents/IN-1007.pdf.tax.yml");
-    $foreignHash = hash_file('sha256', "$root/documents/X-USD.pdf.tax.yml");
+    // Alle YAML-Payments entfernen; CSV-Links außerhalb des neuen Scopes erhalten.
     $upgrade = new ReceivableUpgrade($docs, $paymentsPath, 'DE123');
-    checkReceivable($upgrade->run() === ['documents' => 1, 'payments' => 1, 'unresolved' => 0], 'Upgrade scope');
+    $blocked = false;
+    try {
+        ReceivableUpgrade::assertUpgraded($docs);
+    } catch (RuntimeException $exception) {
+        $blocked = str_contains($exception->getMessage(), 'brix tax upgrade');
+    }
+    checkReceivable($blocked, 'Legacy YAML did not require upgrade');
+    $expected = [];
+    foreach (['X-1006', 'IN-1007', 'X-USD'] as $number) {
+        $expected[$number] = phore_file("$root/documents/$number.pdf.tax.yml")->get_yaml();
+        unset($expected[$number]['payments']);
+    }
+    checkReceivable($upgrade->run() === ['documents' => 3, 'payments' => 1, 'unresolved' => 0], 'Upgrade scope');
+    ReceivableUpgrade::assertUpgraded($docs);
     checkReceivable($upgrade->run() === ['documents' => 0, 'payments' => 0, 'unresolved' => 0], 'Upgrade idempotence');
-    checkReceivable(hash_file('sha256', "$root/documents/IN-1007.pdf.tax.yml") === $inboundHash, 'Inbound YAML changed');
-    checkReceivable(hash_file('sha256', "$root/documents/X-USD.pdf.tax.yml") === $foreignHash, 'Foreign YAML changed');
-    checkReceivable(!array_key_exists('payments', phore_file("$root/documents/X-1006.pdf.tax.yml")->get_yaml()), 'Legacy YAML field retained');
+    foreach ($expected as $number => $metadata) {
+        checkReceivable(phore_file("$root/documents/$number.pdf.tax.yml")->get_yaml() === $metadata,
+            "Unexpected metadata change in $number");
+    }
     checkReceivable(str_contains(file_get_contents($paymentsPath), 'extra-P-LEGACY'), 'Custom CSV column lost');
     $paymentHash = hash_file('sha256', $paymentsPath);
     $manager = new ReceivableBookingsManager($docs, $paymentsPath, $bookingsPath);
     $legacy = $manager->payments();
     checkReceivable($legacy->select(['paymentId' => 'P-LEGACY'])->invoiceFile === '', 'Legacy outbound link retained');
     checkReceivable($legacy->select(['paymentId' => 'P-INBOUND'])->invoiceFile === 'IN-1007.pdf', 'Inbound link lost');
+    checkReceivable($legacy->select(['paymentId' => 'P-FOREIGN'])->invoiceFile === 'X-USD.pdf', 'Foreign link lost');
 
     // Auch eine bereits ausgeglichene Rechnung darf keinen zweiten Treffer verdecken.
     $manager->commitManual('AX-4300', [[
@@ -209,6 +222,9 @@ try {
 
     // Offene Ausgangsrechnungen aller Jahre, keine bezahlten oder fremden Belege.
     $list = new InboundPaymentsManager($docs, $manager);
+    $inbound = $list->getList('inbound');
+    checkReceivable(count($inbound) === 1 && $inbound[0]['Amount Paid'] === -30.0
+        && $inbound[0]['Payment Date'] === '2026-01-07', 'Inbound payment not read from CSV');
     $openInvoices = array_column($list->getOpenInvoices(), 'Invoice Id');
     sort($openInvoices);
     checkReceivable($openInvoices === ['AX-4100', 'X-0999', 'X-1004', 'X-1005', 'X-4100', 'X-4200', 'X-4300', 'X_4200'], 'Unexpected open invoice export scope');

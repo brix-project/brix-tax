@@ -21,6 +21,8 @@ $payments->addObject($assignedPayment);
 $otherPayment = new PaymentsEntity('P-OTHER-2026', 'TEST', '2026-07-15', -2591.82, 'EUR', -2591.82, 'EUR', 'Other', 'DE456', 'Re X-629');
 $otherPayment->invoiceFile = '2026/other.pdf';
 $payments->addObject($otherPayment);
+$newPayment = new PaymentsEntity('P-NEW-2026', 'TEST', '2026-07-16', -10.0, 'EUR', -10.0, 'EUR', 'Roland Distl', 'DE123', 'Re X-629');
+$payments->addObject($newPayment);
 $payments->save();
 
 $managerReflection = new ReflectionClass(DocumentsManager::class);
@@ -34,22 +36,23 @@ $meta->invoiceDate = '2026-07-07';
 $meta->invoiceTotal = 2591.82;
 $meta->direction = 'inbound';
 $meta->file = '2026/_leuffen/2026-07-07__X629.pdf';
-$meta->payments = [];
 
 $connectPayments = $managerReflection->getMethod('connectPayments');
-$result = $connectPayments->invoke($manager, $meta);
-$result = $connectPayments->invoke($manager, $result);
+$connectPayments->invoke($manager, $meta);
+$connectPayments->invoke($manager, $meta);
 
-assert(count($result->payments) === 1);
-assert($result->payments[0]->paymentId === 'P-ASSIGNED-2026');
-assert($result->payments[0]->paymentAmount === -2591.82);
+assert(!property_exists($meta, 'payments'));
+assert($newPayment->invoiceFile === $meta->file);
+assert($assignedPayment->invoiceFile === $meta->file);
+assert($assignedPayment->amount === -2591.82);
 assert($otherPayment->invoiceFile === '2026/other.pdf');
 
 // Ausgangsrechnungen dürfen nicht mehr direkt im Beleg verknüpft werden.
 $outbound = clone $meta;
 $outbound->direction = 'outbound';
-$outbound->payments = [];
-assert($connectPayments->invoke($manager, $outbound)->payments === []);
+$outbound->file = '2026/outbound.pdf';
+$connectPayments->invoke($manager, $outbound);
+assert($newPayment->invoiceFile === $meta->file);
 
 unlink($paymentsFile);
 echo "DocumentsManagerTest OK\n";

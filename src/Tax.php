@@ -47,19 +47,27 @@ class Tax extends AbstractBrixCommand
     }
 
 
+    private function assertUpgraded(): void
+    {
+        ReceivableUpgrade::assertUpgraded($this->scanDir);
+    }
+
     public function scan(string $resetConnections = "") {
+        $this->assertUpgraded();
         $scanManager = new DocumentsManager($this->brixEnv, $this->accountsSuppliersTable);
         $scanManager->scan($resetConnections === "yes");
     }
 
 
     public function payments_scan() {
+        $this->assertUpgraded();
         $paymentsScanManager = new PaymentsScanManager($this->brixEnv);
         $paymentsScanManager->scanPayments();
     }
 
 
     public function update_journal(?string $year = null) {
+        $this->assertUpgraded();
         if ($year === null) {
             $year = date("Y");
         }
@@ -77,6 +85,7 @@ class Tax extends AbstractBrixCommand
     }
 
     public function analytics (?int $year = null) {
+        $this->assertUpgraded();
         if ($year === null) {
             $year = date("Y");
         }
@@ -92,6 +101,7 @@ class Tax extends AbstractBrixCommand
 
     }
     public function bwa(?int $year = null) {
+        $this->assertUpgraded();
         if ($year === null) {
             $year = (int)date("Y");
         }
@@ -122,6 +132,7 @@ class Tax extends AbstractBrixCommand
     }
 
     public function account_overview (?int $year = null) {
+        $this->assertUpgraded();
         if ($year === null) {
             $year = date("Y");
         }
@@ -138,6 +149,7 @@ class Tax extends AbstractBrixCommand
     }
     
     public function export(string $from, string $to) {
+        $this->assertUpgraded();
 
         $exportDir = $this->brixEnv->rootDir->withRelativePath($this->config->export_dir)->withRelativePath("{$from}__{$to}")->assertDirectory(true);
         $scanManager = new DocumentsManager($this->brixEnv, $this->accountsSuppliersTable);
@@ -171,7 +183,7 @@ class Tax extends AbstractBrixCommand
         );
     }
 
-    /** Alte Ausgangsrechnungszuordnungen entfernen; danach bookings_scan ausführen. */
+    /** Legacy-Payments aus allen Beleg-YAMLs entfernen; danach bookings_scan ausführen. */
     public function upgrade(): void
     {
         $upgrade = new ReceivableUpgrade(
@@ -192,6 +204,7 @@ class Tax extends AbstractBrixCommand
     /** Automatische EUR-Ausgangsrechnungszuordnungen ohne erneuten Belegscan aufbauen. */
     public function bookings_scan(): void
     {
+        $this->assertUpgraded();
         $count = $this->receivables()->rebuildAutomatic();
         Out::TextSuccess("Rebuilt $count automatic outbound bookings.");
     }
@@ -199,11 +212,13 @@ class Tax extends AbstractBrixCommand
     /** AI-gestützte manuelle Zuordnung mit expliziter Terminal-Freigabe. */
     public function autobuchung(string $invoiceNumber): void
     {
+        $this->assertUpgraded();
         (new BookingConsole($this->receivables()))->run($invoiceNumber);
     }
 
     public function unassigned_payments(): void
     {
+        $this->assertUpgraded();
         $manager = $this->receivables();
         $rows = [];
         foreach ($manager->payments()->getUnassignedPayments($manager->bookings()) as $entry) {
@@ -228,6 +243,7 @@ class Tax extends AbstractBrixCommand
     /** Exportiert ausschließlich offene Ausgangsrechnungen aller Jahre. */
     public function export_open_invoices(): void
     {
+        $this->assertUpgraded();
         $manager = new InboundPaymentsManager($this->scanDir, $this->receivables());
         $rows = $manager->getOpenInvoices();
         $exportDir = $this->brixEnv->rootDir
@@ -242,6 +258,7 @@ class Tax extends AbstractBrixCommand
 
     public function payment_list(string $direction = 'outbound', ?string $year = null): void
     {
+        $this->assertUpgraded();
         $year ??= date('Y');
         $manager = new InboundPaymentsManager($this->scanDir, $this->receivables());
         $list = $manager->getList($direction, $year);

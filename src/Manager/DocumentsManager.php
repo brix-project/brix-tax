@@ -9,7 +9,6 @@ use Brix\Tax\Tables\Payments\PaymentsEntity;
 use Brix\Tax\Tables\Payments\PaymentsTable;
 use Brix\Tax\Type\T_TaxConfig;
 use Brix\Tax\Type\T_TaxMeta;
-use Brix\Tax\Type\T_TaxMetaPayment;
 use Lack\Keystore\KeyStore;
 use Lack\OpenAi\LackOpenAiFacet;
 use Micx\SDK\Docfusion\DocfusionClient;
@@ -65,9 +64,10 @@ class DocumentsManager
     }
 
 
-    private function connectPayments(T_TaxMeta $meta) : T_TaxMeta{
+    private function connectPayments(T_TaxMeta $meta): void
+    {
         if ($meta->direction !== 'inbound') {
-            return $meta;
+            return;
         }
         foreach ($this->paymentsTable->getGenerator() as $curPayment) {
             /* @var $curPayment PaymentsEntity */
@@ -94,28 +94,18 @@ class DocumentsManager
             if ($curPayment->invoiceFile !== "" && $curPayment->invoiceFile !== $meta->file)
                 continue; // Payment assigned to another invoice
 
-            $paymentAlreadyConnected = false;
-            foreach ($meta->payments as $connectedPayment) {
-                if ($connectedPayment->paymentId === $curPayment->paymentId) {
-                    $paymentAlreadyConnected = true;
-                    break;
-                }
-            }
-
-            if (!$paymentAlreadyConnected) {
+            if ($curPayment->invoiceFile === "") {
                 Out::TextSuccess("New Payment found for: $meta->file: " . $curPayment->amount);
-                $meta->payments[] = new T_TaxMetaPayment($curPayment->paymentId, $curPayment->date, $curPayment->references, $curPayment->amount);
             }
             $curPayment->invoiceFile = $meta->file;
             $curPayment->invoiceDiff = $curPayment->amount - $meta->invoiceTotal;
             $this->paymentsTable->save();
 
         }
-        return $meta;
     }
 
 
-    private function indexDocument(string $yamlFile, bool $resetConnections = false) {
+    private function indexDocument(string $yamlFile) {
         $origFile = preg_replace("/\.tax\.yml$/", "", $yamlFile);
         $origFileExt = pathinfo($origFile, PATHINFO_EXTENSION);
 
@@ -128,9 +118,6 @@ class DocumentsManager
             $data->direction = "outbound";
         } else {
             $data->direction = "inbound";
-        }
-        if ($resetConnections && $data->direction === 'inbound') {
-            $data->payments = [];
         }
 
         // Validate Sums
@@ -164,13 +151,9 @@ class DocumentsManager
 
         $data->file = $relTargetOrigFile;
         if ($data->direction === 'inbound') {
-            $data = $this->connectPayments($data);
+            $this->connectPayments($data);
         }
-        $metadata = (array) $data;
-        if ($data->direction === 'outbound' && $data->invoiceCurrency === 'EUR') {
-            unset($metadata['payments']);
-        }
-        $yamlFile->set_yaml($metadata);
+        $yamlFile->set_yaml((array) $data);
 
         phore_file($yamlFile)->rename($targetMetaFile);
 
@@ -207,7 +190,7 @@ class DocumentsManager
             }
             $metaFile = phore_file($file . ".tax.yml");
             if ($metaFile->exists()) {
-                $this->indexDocument($metaFile, $resetConnections);
+                $this->indexDocument($metaFile);
                 $i++;
                 continue;
             }
@@ -220,7 +203,7 @@ class DocumentsManager
                 continue;
             }
             $iNew++;
-            $this->indexDocument($metaFile, $resetConnections);
+            $this->indexDocument($metaFile);
 
         }
         Out::TextSuccess("Scanned $i documents. Found $iNew new documents.");

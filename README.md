@@ -10,12 +10,14 @@ Requires PHP 8.5, the PHP readline extension and `pdftotext` (`poppler-utils`).
 Die CSV-Datei `buchung_ausgangsrechnungen.csv` im Brix-Projektverzeichnis
 ist die einzige Quelle für den Zahlungsstatus von EUR-Ausgangsrechnungen.
 Rechnungsnummern sind innerhalb dieses Scopes eindeutig. Eingangsrechnungen
-und ihre bisherigen Zuordnungen bleiben unverändert.
+lesen ihre Zahlungszuordnungen direkt aus `payments.csv` (`invoiceFile`).
+Beleg-YAMLs enthalten keine Zahlungszuordnungen mehr.
 
 ### Einmaliges Upgrade
 
-Vor dem ersten neuen Scan eine Sicherung der Beleg-YAMLs und
-`payments.csv` erstellen. Keine anderen Scan- oder Buchungsprozesse
+Vor dem Upgrade eine Sicherung der Beleg-YAMLs und `payments.csv`
+erstellen. Reguläre CLI-Kommandos brechen ab, solange ein Beleg den
+alten `payments`-Key enthält. Keine anderen Scan- oder Buchungsprozesse
 parallel ausführen.
 
 ```bash
@@ -23,10 +25,11 @@ brix tax upgrade
 brix tax bookings_scan
 ```
 
-`upgrade` entfernt die alten `payments`-Einträge aus EUR-Ausgangsrechnungen
-aller Jahre und leert die zugehörigen Legacy-Felder `invoiceFile` und
-`invoiceDiff` in `payments.csv`. Nicht eindeutig zuordenbare Alt-Links
-werden gemeldet und nicht gelöscht. Eingangsrechnungen, Fremdwährungsbelege,
+`upgrade` entfernt den gesamten `payments`-Key aus allen Beleg-YAMLs
+und leert für EUR-Ausgangsrechnungen die zugehörigen Legacy-Felder
+`invoiceFile` und `invoiceDiff` in `payments.csv`. Nicht eindeutig
+zuordenbare Alt-Links werden gemeldet und nicht gelöscht.
+CSV-Links von Eingangsrechnungen und Fremdwährungsbelegen,
 Banktransaktionen und andere CSV-Spalten bleiben erhalten. Keine alte
 Zuordnung wird in die neue Buchungstabelle migriert.
 

@@ -13,21 +13,24 @@ class InboundPaymentsManager
     ) {
     }
 
-    /**
-     * Ausgangsrechnungen live aus der Buchungstabelle; Eingangsrechnungen
-     * weiterhin aus ihren bestehenden Metadaten.
-     */
+    /** Ausgangsrechnungen aus der Buchungstabelle, Eingangsrechnungen aus payments.csv. */
     public function getList(string $direction = "outbound", ?string $year = null, bool $onlyOpen = false): array
     {
+        if ($this->receivables === null) {
+            throw new \LogicException('Payment list requires ReceivableBookingsManager');
+        }
+        $legacyPayments = [];
         if ($direction === 'outbound') {
-            if ($this->receivables === null) {
-                throw new \LogicException('Outbound payment list requires ReceivableBookingsManager');
-            }
             $documents = $this->receivables->documents();
             $bookings = $this->receivables->bookings();
         } else {
             $documents = $this->legacyDocuments($direction);
             $bookings = null;
+            foreach ($this->receivables->payments()->getGenerator() as $payment) {
+                if ($payment->invoiceFile !== '') {
+                    $legacyPayments[$payment->invoiceFile][] = $payment;
+                }
+            }
         }
         $full = [];
         foreach ($documents as $data) {
@@ -57,9 +60,12 @@ class InboundPaymentsManager
                 $ret['Open'] = $balance['remainingCents'] / 100;
                 $ret['Status'] = $balance['status'];
             } else {
-                foreach ($data->payments as $payment) {
-                    $ret['Amount Paid'] += $payment->paymentAmount;
-                    $ret['Payment Date'] = $payment->paymentDate;
+                foreach ($legacyPayments[$data->file] ?? [] as $payment) {
+                    $ret['Amount Paid'] += $payment->amount;
+                    if ($ret['Payment Date'] === ''
+                        || strtotime($payment->date) > strtotime($ret['Payment Date'])) {
+                        $ret['Payment Date'] = $payment->date;
+                    }
                 }
             }
             $full[] = $ret;
