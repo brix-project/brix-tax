@@ -6,6 +6,7 @@ $autoload = dirname(__DIR__, 2) . '/vendor/autoload.php';
 require is_file($autoload) ? $autoload : dirname(__DIR__, 4) . '/autoload.php';
 
 use Brix\Tax\Helper\CSVEntityTable;
+use Brix\Tax\Manager\BookingConsole;
 use Brix\Tax\Manager\BookingToolSet;
 use Brix\Tax\Manager\InboundPaymentsManager;
 use Brix\Tax\Manager\ReceivableBookingsManager;
@@ -14,6 +15,8 @@ use Brix\Tax\Tables\Bookings\BookingEntity;
 use Brix\Tax\Tables\Bookings\BookingsTable;
 use Brix\Tax\Tables\Payments\PaymentsEntity;
 use Brix\Tax\Tables\Payments\PaymentsTable;
+use Brix\Tax\Tax;
+use Phore\Cli\Types\T_Command;
 
 function checkReceivable(bool $condition, string $message): void
 {
@@ -442,6 +445,114 @@ try {
     $amounts = array_column($differences, 'amount');
     sort($amounts, SORT_STRING);
     checkReceivable($amounts === ['-10.00', '10.00', '4.00', '9.99'], 'Incorrect exported signed differences');
+
+    // CLI-Binding der tatsächlichen Action-Signatur, ohne Provider oder produktive Daten.
+    $method = new ReflectionMethod(Tax::class, 'autobuchung');
+    $command = T_Command::CreateFromReflection($method);
+    $capture = new class {
+        public array $received = [];
+
+        public function autobuchung(?string $invId, ?string $year, array $argv): void
+        {
+            $this->received = [$invId, $year, $argv];
+        }
+    };
+    foreach ([
+        [[], [null, null, []]],
+        [['--year', '2026'], [null, '2026', []]],
+        [['--year=2026'], [null, '2026', []]],
+        [['--invId', 'X-12345'], ['X-12345', null, []]],
+        [['--invId', '2026'], ['2026', null, []]],
+        [['2026'], [null, null, ['2026']]],
+    ] as [$options, $expected]) {
+        $arguments = [];
+        $command->dispatch($options, $arguments, $capture);
+        checkReceivable($capture->received === $expected, 'Incorrect autobuchung CLI argument binding');
+    }
+    // Ungültige Selektoren müssen vor Zugriff auf die Buchhaltungsdaten abgewiesen werden.
+    $tax = (new ReflectionClass(Tax::class))->newInstanceWithoutConstructor();
+    expectInvalidReceivable(fn () => $tax->autobuchung(argv: ['2026']), 'Bare year accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(invId: '2026', year: '2026'), 'Combined filters accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(year: '26'), 'Invalid year accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(year: ''), 'Empty year accepted');
+    expectInvalidReceivable(fn () => $tax->autobuchung(invId: ''), 'Empty invoice selector accepted');
+
+    // Sammelmodus: Jahresfilter der Zahlungsliste, kein Dialog ohne Änderung.
+    $makeInvoice('X-BATCH-NONE', 200.00, '2090-01-01');
+    $makeInvoice('X-BATCH-ZERO', 200.00, '2090-01-01');
+    $makeInvoice('X-BATCH-BOOK', 100.00, '2090-01-02');
+    $makeInvoice('X-BATCH-SKIP', 100.00, '2090-01-03');
+    $makeInvoice('X-BATCH-ABORT', 100.00, '2090-01-04');
+    $makeInvoice('X-BATCH-AFTER', 100.00, '2090-01-05');
+    $payments = $manager->payments();
+    foreach (['BOOK', 'SKIP', 'ABORT'] as $suffix) {
+        $payments->addObject(new PaymentsEntity(
+            "P-BATCH-$suffix", 'BANK', '2090-02-01', 96.00, 'EUR', 96.00, 'EUR',
+            'Musterfirma', 'DE123', 'Abweichender Text',
+        ));
+    }
+    foreach ([['P-BATCH-ZERO-IN', 10.00], ['P-BATCH-ZERO-OUT', -10.00]] as [$id, $amount]) {
+        $payments->addObject(new PaymentsEntity(
+            $id, 'BANK', '2090-02-01', $amount, 'EUR', $amount, 'EUR',
+            'Musterfirma', 'DE123', 'Abweichender Text',
+        ));
+    }
+    $payments->save();
+    $batchRows = $list->getList('outbound', '2090', onlyOpen: true);
+    checkReceivable(count($batchRows) === 6, 'Batch year filter');
+    $byNumber = array_column($batchRows, null, 'Invoice Id');
+    $batchRows = array_map(static fn (string $suffix): array => $byNumber["X-BATCH-$suffix"],
+        ['NONE', 'ZERO', 'BOOK', 'SKIP', 'ABORT', 'AFTER']);
+    $searched = [];
+    $prompts = [];
+    $answers = ['', '/skip', '/abort'];
+    $console = new BookingConsole(
+        $manager,
+        search: static function (BookingToolSet $tools, string $instruction) use (&$searched): string {
+            $doc = json_decode($tools->getDocument(), true, flags: JSON_THROW_ON_ERROR);
+            $number = $doc['invoiceNumber'];
+            $searched[] = $number;
+            if (in_array($number, ['X-BATCH-BOOK', 'X-BATCH-SKIP', 'X-BATCH-ABORT'], true)) {
+                $tools->setBookingProposal(json_encode([[
+                    'paymentId' => str_replace('X-', 'P-', $number), 'amount' => '96.00',
+                ]], JSON_THROW_ON_ERROR));
+            }
+            if ($number === 'X-BATCH-ZERO') {
+                $tools->setBookingProposal('[{"paymentId":"P-BATCH-ZERO-IN","amount":"10.00"},'
+                    . '{"paymentId":"P-BATCH-ZERO-OUT","amount":"-10.00"}]');
+            }
+            return 'AI answer for ' . $number;
+        },
+        read: static function (string $prompt) use (&$prompts, &$answers): string|false {
+            $prompts[] = $prompt;
+            return array_shift($answers) ?? false;
+        },
+    );
+    ob_start();
+    try {
+        $console->runBatch($batchRows, '2090');
+        $output = ob_get_contents();
+    } finally {
+        ob_end_clean();
+    }
+    checkReceivable($searched === ['X-BATCH-NONE', 'X-BATCH-ZERO', 'X-BATCH-BOOK', 'X-BATCH-SKIP', 'X-BATCH-ABORT'],
+        'Batch did not skip empty proposal or stop on abort');
+    checkReceivable(count($prompts) === 3 && $answers === [], 'Batch opened a dialog without proposal');
+    checkReceivable(str_contains($output, '[1/6] Checking X-BATCH-NONE | Musterfirma | 2090-01-01')
+        && str_contains($output, 'Offen: 200.00 EUR -> Kein neuer Zahlungseingang festgestellt')
+        && !str_contains($output, 'AI answer for X-BATCH-NONE')
+        && !str_contains($output, 'AI answer for X-BATCH-ZERO')
+        && str_contains($output, 'Abgebrochen: 5/6 geprüft | 1 gebucht | 2 unverändert | 1 übersprungen'),
+        'Batch log is not compact or summary is incorrect');
+    $batchBalance = $manager->balance($manager->document('X-BATCH-BOOK'), $manager->bookings());
+    checkReceivable($batchBalance['remainingCents'] === 0 && $batchBalance['internalCents'] === 400,
+        'Confirmed batch proposal did not include payment difference');
+    foreach (['NONE', 'ZERO', 'SKIP', 'ABORT', 'AFTER'] as $suffix) {
+        checkReceivable($manager->bookings()->forInvoice("X-BATCH-$suffix") === [],
+            "Batch stored unconfirmed proposal $suffix");
+    }
+    checkReceivable(count($list->getList('outbound', '2090', onlyOpen: true)) === 5,
+        'Settled batch invoice still in open list');
 
     echo "ReceivableBookingsTest OK\n";
 } finally {

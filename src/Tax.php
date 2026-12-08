@@ -222,11 +222,31 @@ class Tax extends AbstractBrixCommand
             . $result['unmatched'] . ' Zahlung(en) ohne buchbaren Treffer.');
     }
 
-    /** AI-gestützte manuelle Zuordnung mit expliziter Terminal-Freigabe. */
-    public function autobuchung(string $invoiceNumber): void
+    /** Alle offenen Rechnungen, ein Rechnungsjahr oder eine einzelne Rechnung prüfen. */
+    public function autobuchung(?string $invId = null, ?string $year = null, array $argv = []): void
     {
+        if ($argv !== []) {
+            throw new \InvalidArgumentException('autobuchung accepts only --invId or --year, not positional arguments.');
+        }
+        if ($invId !== null && $year !== null) {
+            throw new \InvalidArgumentException('autobuchung: --invId and --year are mutually exclusive.');
+        }
+        if ($year !== null && preg_match('/^[1-9][0-9]{3}$/D', $year) !== 1) {
+            throw new \InvalidArgumentException("autobuchung: invalid --year '$year'; expected a four-digit year.");
+        }
+        if ($invId !== null && trim($invId) === '') {
+            throw new \InvalidArgumentException('autobuchung: --invId must not be empty.');
+        }
+
         $this->assertUpgraded();
-        (new BookingConsole($this->receivables()))->run($invoiceNumber);
+        $manager = $this->receivables();
+        $console = new BookingConsole($manager);
+        if ($invId !== null) {
+            $console->run($invId);
+            return;
+        }
+        $list = new InboundPaymentsManager($this->scanDir, $manager);
+        $console->runBatch($list->getList('outbound', $year, onlyOpen: true), $year);
     }
 
     /** Storno einer unbezahlten EUR-Ausgangsrechnung mit Pflichtgrund. */

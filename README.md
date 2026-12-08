@@ -70,8 +70,27 @@ die CSV weiterhin die Spaltenüberschriften.
 ### AI-gestützte manuelle Buchung
 
 ```bash
-brix tax autobuchung X-12345
+brix tax autobuchung
+brix tax autobuchung --year 2026
+brix tax autobuchung --invId X-12345
 ```
+
+Ohne Parameter prüft `autobuchung` alle offenen EUR-Ausgangsrechnungen
+aller Jahre, nach Fälligkeit sortiert. `--year` filtert nach Rechnungsjahr;
+`--invId` wählt eine einzelne Rechnung, auch bei vierstelliger Nummer.
+Beide Optionen sind gegenseitig exklusiv. Positionsargumente sind nicht
+zulässig. Der Einzelmodus bleibt interaktiv, auch ohne Treffer.
+
+Im Sammelmodus wird vor jeder Suche eine Log-Zeile mit Fortschritt,
+Rechnungsnummer, Empfänger, Rechnungsdatum, Fälligkeit, Betrag,
+Bankzahlungen, internen Buchungen und offenem Rest ausgegeben.
+Das Ergebnis wird an dieselbe Zeile angehängt. Ohne wirksamen
+Buchungsvorschlag folgt die nächste Rechnung ohne Dialog oder AI-Text.
+Auch eine mögliche Kleinbetragsausbuchung öffnet den Dialog. Enter
+speichert nur den bestätigten Vorschlag. `/skip` überspringt die
+aktuelle Rechnung; `/abort` oder EOF beendet den gesamten Durchlauf.
+Am Ende wird eine Statistik ausgegeben. Ein technischer Fehler bricht
+den Durchlauf ab; bereits bestätigte Buchungen bleiben erhalten.
 
 Die Konsole nutzt Phore AI Harness (`phore/ai-harness:dev-main`).
 Der OpenAI-Key wird wie bei der Harness üblich aus `OPENAI_API_KEY`
@@ -168,7 +187,7 @@ zurückgenommen werden; anschließend die Zahlung neu zuordnen:
 
 ```bash
 brix tax undo_payment_difference X-12345 "Nachzahlung"
-brix tax autobuchung X-12345
+brix tax autobuchung --invId X-12345
 ```
 
 Der normale Zeitraumexport enthält `zahlungsdifferenzen.csv` mit
@@ -181,7 +200,7 @@ die steuerliche Einordnung erfolgt durch den Steuerberater.
 
 ```bash
 brix tax cancel X-12345 "Auftrag zurückgezogen"
-# Oder in autobuchung X-12345: /storno Auftrag zurückgezogen
+# Oder in autobuchung --invId X-12345: /storno Auftrag zurückgezogen
 ```
 
 Nur positive EUR-Ausgangsrechnungen ohne bestehende Bank- oder interne
