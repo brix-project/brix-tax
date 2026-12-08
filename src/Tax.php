@@ -256,12 +256,12 @@ class Tax extends AbstractBrixCommand
         Out::TextSuccess(sprintf('Exported %d open invoices to %s', count($rows), $file));
     }
 
-    public function payment_list(string $direction = 'outbound', ?string $year = null): void
+    public function payment_list(string $direction = 'outbound', ?string $year = null, string $onlyOpen = ''): void
     {
         $this->assertUpgraded();
         $year ??= date('Y');
         $manager = new InboundPaymentsManager($this->scanDir, $this->receivables());
-        $list = $manager->getList($direction, $year);
+        $list = $manager->getList($direction, $year, onlyOpen: $onlyOpen === 'yes');
         if ($list === []) {
             Out::TextInfo("No $direction invoices for $year.");
             return;
@@ -294,6 +294,16 @@ class Tax extends AbstractBrixCommand
             unset($row);
         }
         ksort($outByMonth);
+        // Summe vor der Umrechnung in EUR bilden, damit Cent-Beträge exakt bleiben.
+        $total = ['Month' => 'Total'];
+        foreach ($outByMonth as $row) {
+            foreach ($row as $column => $value) {
+                if ($column !== 'Month') {
+                    $total[$column] = ($total[$column] ?? 0) + $value;
+                }
+            }
+        }
+        $outByMonth['Total'] = $total;
         foreach ($outByMonth as &$row) {
             foreach (['Amount', 'Paid', 'Open', 'Internal', 'Settled'] as $column) {
                 if (isset($row[$column])) {

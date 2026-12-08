@@ -42,6 +42,8 @@ Auch `brix tax scan` führt die Automatik nach dem Belegscan aus.
 
 ```bash
 brix tax payment_list outbound 2026
+brix tax payment_list outbound 2026 yes
+brix tax payment_list inbound 2026 yes
 brix tax unassigned_payments
 brix tax export_open_invoices
 ```
@@ -50,6 +52,9 @@ Die Beleganzeige zeigt Bankzahlungen (`Amount Paid`), interne Buchungen
 (`Internal Amount`), den gesamten Ausgleich (`Amount Settled`) und
 den offenen Betrag (`Open`). Alle Werte werden aus den aktuellen Buchungen
 berechnet, nicht im Beleg gespeichert.
+Der optionale dritte Parameter `yes` beschränkt die Liste auf offene
+Rechnungen des ausgewählten Jahres, einschließlich Teilzahlungen.
+Die Monatstabelle endet mit einer `Total`-Zeile für die angezeigten Belege.
 
 `unassigned_payments` zeigt vollständig oder teilweise unzugeordnete
 EUR-Zahlungen mit Originalbetrag, gebuchtem Betrag und Restbetrag.
@@ -102,7 +107,7 @@ Zahlungsreste gegen den aktuellen Stand erneut geprüft.
 
 | Spalte | Bedeutung |
 | --- | --- |
-| bookingId | Eindeutige ID der Buchungszeile (nicht des Belegs) |
+| bookingId | Eindeutige sechsstellige alphanumerische Buchungs-ID |
 | invoiceNumber | Rechnungsnummer der Ausgangsrechnung |
 | paymentId | ID einer Banktransaktion; leer bei internem Konto |
 | internalAccount | `ROUNDING` oder `BAD_DEBT`; leer bei Banktransaktion |
@@ -116,9 +121,9 @@ Beispiel: Rechnung X-12345 über 100 EUR, Bankzahlungen über 60 EUR und
 
 ```csv
 bookingId,invoiceNumber,paymentId,internalAccount,amountCents,bookingDate,origin,comment
-M-1,X-12345,P-ABCDE-2026,,6000,2026-07-01,manual,
-M-2,X-12345,P-FGHIJ-2026,,3998,2026-07-05,manual,
-M-3,X-12345,,ROUNDING,2,2026-07-05,manual,Rundungsdifferenz
+B4J9K2,X-12345,P-ABCDE-2026,,6000,2026-07-01,manual,
+F7C3W8,X-12345,P-FGHIJ-2026,,3998,2026-07-05,manual,
+R2A6Q5,X-12345,,ROUNDING,2,2026-07-05,manual,Rundungsdifferenz
 ```
 
 Mehrere Zeilen können dieselbe Rechnung oder dieselbe Zahlung referenzieren.

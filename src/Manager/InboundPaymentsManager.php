@@ -2,6 +2,7 @@
 
 namespace Brix\Tax\Manager;
 
+use Brix\Tax\Tables\Bookings\BookingsTable;
 use Brix\Tax\Type\T_TaxMeta;
 use Phore\FileSystem\PhoreDirectory;
 
@@ -60,13 +61,23 @@ class InboundPaymentsManager
                 $ret['Open'] = $balance['remainingCents'] / 100;
                 $ret['Status'] = $balance['status'];
             } else {
+                $paidCents = 0;
                 foreach ($legacyPayments[$data->file] ?? [] as $payment) {
-                    $ret['Amount Paid'] += $payment->amount;
+                    $paidCents += BookingsTable::cents($payment->amount);
                     if ($ret['Payment Date'] === ''
                         || strtotime($payment->date) > strtotime($ret['Payment Date'])) {
                         $ret['Payment Date'] = $payment->date;
                     }
                 }
+                // Eingangsrechnungen haben positive Rechnungsbeträge und negative Zahlungen.
+                $totalCents = BookingsTable::cents($data->invoiceTotal);
+                $remainingCents = $totalCents + $paidCents;
+                if ($onlyOpen && ($remainingCents <= 0 || $totalCents <= 0
+                    || strtolower((string) $data->type) === 'credit note')) {
+                    continue;
+                }
+                $ret['Amount Paid'] = $paidCents / 100.0;
+                $ret['Open'] = $remainingCents / 100;
             }
             $full[] = $ret;
         }

@@ -120,6 +120,7 @@ final class ReceivableBookingsManager
             $documents = $this->documents();
             $bookings = $this->bookings();
             $bookings->removeAutomatic();
+            $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
             $payments = $this->payments();
             $this->assertStoredAssignments($documents, $bookings, $payments);
             $available = $payments->getUnassignedPayments($bookings);
@@ -176,10 +177,11 @@ final class ReceivableBookingsManager
                     continue;
                 }
                 // Bei einer Überzahlung bleibt der nicht benötigte Betrag verfügbar.
+                ksort($matches, SORT_STRING);
                 foreach ($matches as $number => $open) {
                     $amount = $remaining > 0 ? min($remaining, $open) : max($remaining, $open);
                     $bookings->addObject(new BookingEntity(
-                        bookingId: 'A-' . hash('sha256', $number . "\0" . $payment->paymentId),
+                        bookingId: $this->nextBookingId($usedIds, $number . "\0" . $payment->paymentId),
                         invoiceNumber: (string) $number,
                         paymentId: $payment->paymentId,
                         amountCents: $amount,
@@ -257,6 +259,7 @@ final class ReceivableBookingsManager
             $available[$entry['payment']->paymentId] = $entry;
         }
         $result = [];
+        $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
         $net = 0;
         foreach ($rows as $row) {
             if (!is_array($row) || !is_int($row['amountCents'] ?? null)
@@ -298,7 +301,7 @@ final class ReceivableBookingsManager
             }
             $net += $amount;
             $result[] = new BookingEntity(
-                bookingId: 'M-' . bin2hex(random_bytes(16)),
+                bookingId: $this->nextBookingId($usedIds, bin2hex(random_bytes(16))),
                 invoiceNumber: $number,
                 paymentId: $paymentId,
                 internalAccount: $account,
@@ -341,20 +344,53 @@ final class ReceivableBookingsManager
         $payments->getUnassignedPayments($bookings);
     }
 
+    /** Reserviert eine kurze ID; bei Kollision wird deterministisch weitergesucht. */
+    private function nextBookingId(array &$usedIds, string $seed): string
+    {
+        for ($attempt = 0; ; ++$attempt) {
+            $hash = hash('sha256', $seed . "\0" . $attempt);
+            $id = strtoupper(substr(str_pad(base_convert(substr($hash, 0, 10), 16, 36), 6, '0', STR_PAD_LEFT), -6));
+            if (!isset($usedIds[$id])) {
+                $usedIds[$id] = true;
+                return $id;
+            }
+        }
+    }
+
     private function withLock(callable $callback): mixed
     {
         $lockPath = $this->bookingsPath . '.lock';
-        $handle = fopen($lockPath, 'c');
-        if ($handle === false) {
-            throw new \RuntimeException("Cannot open booking lock '$lockPath'");
-        }
-        try {
-            if (!flock($handle, LOCK_EX)) {
-                throw new \RuntimeException("Cannot acquire booking lock '$lockPath'");
+        while (true) {
+            $handle = fopen($lockPath, 'c');
+            if ($handle === false) {
+                throw new \RuntimeException("Cannot open booking lock '$lockPath'");
             }
-            return $callback();
-        } finally {
-            fclose($handle);
+            try {
+                if (!flock($handle, LOCK_EX)) {
+                    throw new \RuntimeException("Cannot acquire booking lock '$lockPath'");
+                }
+
+                // Wartende Prozesse können noch einen bereits gelöschten Inode halten.
+                clearstatcache(true, $lockPath);
+                $opened = fstat($handle);
+                $current = @stat($lockPath);
+                if ($opened === false) {
+                    throw new \RuntimeException("Cannot stat booking lock '$lockPath'");
+                }
+                if ($current === false || $opened['dev'] !== $current['dev']
+                    || $opened['ino'] !== $current['ino']) {
+                    continue;
+                }
+
+                try {
+                    return $callback();
+                } finally {
+                    // Erst nach Ende der Verarbeitung und noch unter exklusivem Lock löschen.
+                    unlink($lockPath);
+                }
+            } finally {
+                fclose($handle);
+            }
         }
     }
 }
