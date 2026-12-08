@@ -6,6 +6,9 @@ namespace Brix\Tax\Tables\Bookings;
 
 final class BookingEntity
 {
+    /** Relative document path for inbound invoices; empty for outbound invoices. */
+    public string $invoiceFile = '';
+
     public const AUTOMATIC = 'automatic';
     public const MANUAL = 'manual';
     public const ROUNDING = 'ROUNDING';

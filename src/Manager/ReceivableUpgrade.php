@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Brix\Tax\Manager;
 
 use Brix\Tax\Helper\CSVEntityTable;
+use Brix\Tax\Tables\Bookings\BookingEntity;
+use Brix\Tax\Tables\Bookings\BookingsTable;
 use Phore\FileSystem\PhoreDirectory;
 
 /** Einmaliger Cleanup der alten Zuordnungen; keine ORM-Migration. */
@@ -38,6 +40,7 @@ final class ReceivableUpgrade
     {
         $outboundFiles = $protectedFiles = $outboundIds = $protectedIds = [];
         $documents = [];
+        $inboundFiles = [];
         foreach ($this->documentsDir->genWalk('*.tax.yml', true) as $file) {
             $yaml = phore_file($file);
             $data = $yaml->get_yaml();
@@ -50,6 +53,13 @@ final class ReceivableUpgrade
                 && ($data['invoiceCurrency'] ?? '') === 'EUR';
             $relativeFile = $data['file'] ?? '';
             if ($relativeFile !== '') {
+                if (!$outbound && ($data['invoiceCurrency'] ?? '') === 'EUR'
+                    && ($direction === 'inbound' || ($direction === null && ($data['senderVatNumber'] ?? '') !== $this->myVatId))) {
+                    if (isset($inboundFiles[$relativeFile])) {
+                        throw new \RuntimeException("Duplicate inbound document '$relativeFile'");
+                    }
+                    $inboundFiles[$relativeFile] = $data;
+                }
                 if ($outbound) {
                     $outboundFiles[$relativeFile] = true;
                 } else {
@@ -73,10 +83,10 @@ final class ReceivableUpgrade
             }
         }
 
-        // Raw CSV: Legacy-Spalten, Eingangsrechnungen, Fremdwährungen und
-        // alle anderen Spalten/Werte bleiben unverändert erhalten.
+        // Raw CSV: Fremdwährungslinks und fremde Spalten bleiben unverändert.
+        // EUR-Eingangslinks werden in die Buchungstabelle übernommen.
         [$count, $unresolved] = $this->clearPaymentLinks(
-            $outboundFiles, $protectedFiles, $outboundIds, $protectedIds,
+            $outboundFiles, $protectedFiles, $outboundIds, $protectedIds, $inboundFiles,
         );
         foreach ($documents as [$yaml, $data]) {
             $yaml->set_yaml($data);
@@ -90,6 +100,7 @@ final class ReceivableUpgrade
         array $protectedFiles,
         array $outboundIds,
         array $protectedIds,
+        array $inboundFiles,
     ): array {
         if (!is_file($this->paymentsPath)) {
             return [0, 0];
@@ -100,6 +111,10 @@ final class ReceivableUpgrade
         }
         $rows = [];
         $count = $unresolved = 0;
+        $inbound = new BookingsTable(dirname($this->paymentsPath) . '/' . BookingsTable::INBOUND_FILE_NAME, true);
+        $outbound = new BookingsTable(dirname($this->paymentsPath) . '/' . BookingsTable::FILE_NAME);
+        $changed = false;
+        $usedIds = array_fill_keys(array_column($inbound->getData(), 'bookingId'), true);
         try {
             $header = fgetcsv($handle, escape: "\\");
             if ($header === false) {
@@ -114,7 +129,57 @@ final class ReceivableUpgrade
             while (($row = fgetcsv($handle, escape: "\\")) !== false) {
                 $file = $row[$fileColumn] ?? '';
                 $id = $idColumn === false ? '' : ($row[$idColumn] ?? '');
-                if ($file !== '' && !isset($protectedFiles[$file]) && !isset($protectedIds[$id])) {
+                if (isset($inboundFiles[$file])) {
+                    $payment = array_combine($header, $row);
+                } else {
+                    $payment = [];
+                }
+                if (isset($inboundFiles[$file]) && ($payment['currency'] ?? '') === 'EUR') {
+                    $meta = $inboundFiles[$file];
+                    $amount = BookingsTable::parseAmountCents($payment['amount'] ?? null);
+                    $date = strtotime($payment['date'] ?? '');
+                    $number = (string) ($meta['invoiceNumber'] ?? '');
+                    if ($id === '' || $number === '' || $date === false || $amount === 0
+                        || $outbound->paymentCents($id) !== 0) {
+                        throw new \RuntimeException("Cannot migrate inbound payment '$id' for '$file'");
+                    }
+                    // Erst Buchungen sichern, danach Legacy-Link löschen. Bei erneutem
+                    // Upgrade nach einem Abbruch die bereits übernommene Zeile erkennen.
+                    $existing = $inbound->query(['paymentId' => $id]);
+                    if ($existing !== []) {
+                        if (count($existing) !== 1 || $existing[0]->invoiceFile !== $file
+                            || $existing[0]->invoiceNumber !== $number
+                            || BookingsTable::parseAmountCents($existing[0]->amount) !== $amount) {
+                            throw new \RuntimeException("Conflicting inbound migration for payment '$id'");
+                        }
+                    } else {
+                        for ($attempt = 0; ; ++$attempt) {
+                            $hash = hash('sha256', $file . "\0" . $id . "\0" . $attempt);
+                            $bookingId = strtoupper(substr(str_pad(base_convert(substr($hash, 0, 10), 16, 36), 6, '0', STR_PAD_LEFT), -6));
+                            if (!isset($usedIds[$bookingId])) {
+                                break;
+                            }
+                        }
+                        $usedIds[$bookingId] = true;
+                        $booking = new BookingEntity(
+                            bookingId: $bookingId,
+                            invoiceNumber: $number,
+                            paymentId: $id,
+                            amount: BookingsTable::formatAmount($amount),
+                            bookingDate: date('Y-m-d', $date),
+                            origin: BookingEntity::AUTOMATIC,
+                            comment: 'Legacy payment assignment',
+                        );
+                        $booking->invoiceFile = $file;
+                        $inbound->addObject($booking);
+                        $changed = true;
+                    }
+                    $row[$fileColumn] = '';
+                    if ($diffColumn !== false && array_key_exists($diffColumn, $row)) {
+                        $row[$diffColumn] = '';
+                    }
+                    ++$count;
+                } elseif ($file !== '' && !isset($protectedFiles[$file]) && !isset($protectedIds[$id])) {
                     if (isset($outboundFiles[$file]) || isset($outboundIds[$id])) {
                         $row[$fileColumn] = '';
                         if ($diffColumn !== false && array_key_exists($diffColumn, $row)) {
@@ -129,6 +194,9 @@ final class ReceivableUpgrade
             }
         } finally {
             fclose($handle);
+        }
+        if ($changed) {
+            $inbound->save();
         }
         if ($count > 0) {
             CSVEntityTable::writeRowsAtomic($this->paymentsPath, $header, $rows);

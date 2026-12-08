@@ -52,10 +52,10 @@ class Tax extends AbstractBrixCommand
         ReceivableUpgrade::assertUpgraded($this->scanDir);
     }
 
-    public function scan(string $resetConnections = "") {
+    public function scan() {
         $this->assertUpgraded();
         $scanManager = new DocumentsManager($this->brixEnv, $this->accountsSuppliersTable);
-        $scanManager->scan($resetConnections === "yes");
+        $scanManager->scan();
     }
 
 
@@ -205,21 +205,37 @@ class Tax extends AbstractBrixCommand
         }
     }
 
-    /** Automatische EUR-Ausgangsrechnungszuordnungen ohne erneuten Belegscan aufbauen. */
-    public function bookings_scan(bool $reconnect = false): void
+    /** Zahlungszuordnungen ohne Belegscan aufbauen; optional nur eine Richtung. */
+    public function bookings_scan(bool $reconnect = false, ?string $direction = null, array $argv = []): void
     {
+        if (count($argv) > 1 || ($argv !== [] && $direction !== null)) {
+            throw new \InvalidArgumentException('bookings_scan: specify at most one direction.');
+        }
+        $direction ??= $argv[0] ?? 'both';
+        if (!in_array($direction, ['both', 'inbound', 'outbound'], true)) {
+            throw new \InvalidArgumentException("Invalid booking direction '$direction'");
+        }
         $this->assertUpgraded();
-        $result = $this->receivables()->scanAutomatic($reconnect);
-        foreach (['removed' => 'Entfernt', 'added' => 'Hinzugefügt'] as $key => $label) {
-            foreach ($result[$key] as $row) {
-                Out::TextInfo("$label: {$row['invoiceNumber']} / {$row['paymentId']} / {$row['amount']} EUR");
+        foreach ($direction === 'both' ? ['inbound', 'outbound'] : [$direction] as $scope) {
+            $label = strtoupper($scope);
+            $manager = $this->receivables()->forDirection($scope);
+            Out::TextInfo("[$label] Scanning invoice bookings");
+            $result = $manager->scanAutomatic($reconnect);
+            foreach (['removed' => 'Removed', 'added' => 'Added'] as $key => $action) {
+                foreach ($result[$key] as $row) {
+                    $invoice = $row['invoiceFile'] ?: $row['invoiceNumber'];
+                    Out::TextInfo("[$label] $action: $invoice / {$row['paymentId']} / {$row['amount']} EUR");
+                }
             }
+            foreach ($result['warnings'] as $warning) {
+                Out::TextWarning("[$label] $warning");
+            }
+            Out::TextSuccess(sprintf(
+                '[%s] %d invoices; %d added, %d removed, %d unchanged; %d payments without match.',
+                $label, $result['invoices'], count($result['added']), count($result['removed']),
+                $result['unchanged'], $result['unmatched'],
+            ));
         }
-        foreach ($result['warnings'] as $warning) {
-            Out::TextDanger($warning);
-        }
-        Out::TextSuccess(count($result['added']) . ' automatische Zuordnung(en) hinzugefügt; '
-            . $result['unmatched'] . ' Zahlung(en) ohne buchbaren Treffer.');
     }
 
     /** Alle offenen Rechnungen, ein Rechnungsjahr oder eine einzelne Rechnung prüfen. */

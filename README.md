@@ -5,13 +5,30 @@
 Requires PHP 8.5, the PHP readline extension and `pdftotext` (`poppler-utils`).
 
 
-## Zahlungszuordnung für Ausgangsrechnungen
+## Zahlungszuordnung für Eingangs- und Ausgangsrechnungen
 
-Die CSV-Datei `buchung_ausgangsrechnungen.csv` im Brix-Projektverzeichnis
-ist die einzige Quelle für den Zahlungsstatus von EUR-Ausgangsrechnungen.
-Rechnungsnummern sind innerhalb dieses Scopes eindeutig. Eingangsrechnungen
-lesen ihre Zahlungszuordnungen direkt aus `payments.csv` (`invoiceFile`).
-Beleg-YAMLs enthalten keine Zahlungszuordnungen mehr.
+EUR-Zahlungszuordnungen stehen in `buchung_ausgangsrechnungen.csv` bzw.
+`buchung_eingangsrechnungen.csv`. Ausgangsrechnungen werden über ihre
+Rechnungsnummer, Eingangsrechnungen über ihren relativen Dokumentenpfad
+identifiziert. Zahlungsreste berücksichtigen beide Tabellen. Beleg-YAMLs
+enthalten keine Zahlungszuordnungen.
+
+```bash
+brix tax scan
+brix tax payments_scan
+brix tax bookings_scan
+brix tax bookings_scan inbound
+brix tax bookings_scan outbound
+```
+
+Der Belegscan liest und schreibt keine Payments oder Buchungstabellen.
+Der Buchungsscan verarbeitet standardmäßig beide Richtungen getrennt.
+Alternativ ist `--direction inbound|outbound` zulässig. Mehrdeutige
+Referenzen, die zu beiden Richtungen passen, bleiben unzugeordnet.
+`--reconnect` baut automatische Zuordnungen neu auf; manuelle bleiben
+erhalten. Fremdwährungszuordnungen bleiben bis zu einer separaten
+Umstellung in den Legacy-Spalten von `payments.csv`. EUR-Eingangsbelege
+mit solchen Links sind von neuen automatischen Buchungen ausgeschlossen.
 
 ### Einmaliges Upgrade
 
@@ -29,14 +46,16 @@ brix tax bookings_scan
 und leert für EUR-Ausgangsrechnungen die zugehörigen Legacy-Felder
 `invoiceFile` und `invoiceDiff` in `payments.csv`. Nicht eindeutig
 zuordenbare Alt-Links werden gemeldet und nicht gelöscht.
-CSV-Links von Eingangsrechnungen und Fremdwährungsbelegen,
-Banktransaktionen und andere CSV-Spalten bleiben erhalten. Keine alte
-Zuordnung wird in die neue Buchungstabelle migriert.
+EUR-Eingangsrechnungslinks werden mit ihrem bisherigen Zahlungsbetrag
+als automatische Buchungen übernommen und anschließend aus den Legacy-Feldern
+entfernt. Fremdwährungslinks, Banktransaktionen und andere CSV-Spalten
+bleiben erhalten. Die Übernahme ist bei einem erneuten Upgrade idempotent.
+Ausgangszuordnungen werden weiterhin neu aufgebaut.
 
 `bookings_scan` berechnet automatische Buchungen aus den vorhandenen Belegen
 und Bankdaten neu. Bei gleicher Datenlage entstehen dieselben Zuordnungen;
 uneindeutige oder nicht mehr vollständig zuordenbare Zahlungen bleiben offen.
-Auch `brix tax scan` führt die Automatik nach dem Belegscan aus.
+Der Dokumentenscan führt keine Buchungsautomatik aus.
 
 ### Offene Beträge und Export
 
@@ -130,7 +149,8 @@ Zahlungsreste gegen den aktuellen Stand erneut geprüft.
 | Spalte | Bedeutung |
 | --- | --- |
 | bookingId | Eindeutige sechsstellige alphanumerische Buchungs-ID |
-| invoiceNumber | Rechnungsnummer der Ausgangsrechnung |
+| invoiceNumber | Rechnungsnummer |
+| invoiceFile | Relativer Belegpfad bei Eingangsrechnungen; leer bei Ausgangsrechnungen |
 | paymentId | ID einer Banktransaktion; leer bei internem Konto |
 | internalAccount | `ROUNDING`, `BAD_DEBT` oder `PAYMENT_DIFFERENCE`; leer bei Banktransaktion |
 | amount | Vorzeichenbehafteter EUR-Betrag mit zwei Nachkommastellen (z. B. `39.98`) |
@@ -165,8 +185,10 @@ Zuordnung muss als `manual` markiert sein, wenn sie den nächsten Scan
 dient der Zahlungszuordnung und ersetzt kein Buchhaltungsjournal.
 Stornos werden ausschließlich in den Belegmetadaten gespeichert.
 
-Die spätere Eingangsrechnungs-Tabelle `buchung_eingangsrechnungen.csv`
-ist nicht Bestandteil dieser Implementierung.
+Für Eingangsrechnungen sind Bankabgänge negativ und Rückerstattungen positiv.
+Die Beleganzeige normalisiert den offenen Betrag auf die Rechnungsrichtung.
+AI-gestützte manuelle Buchungen und interne Ausbuchungen bleiben auf
+Ausgangsrechnungen beschränkt.
 
 ## Kleinbetragsausbuchung
 

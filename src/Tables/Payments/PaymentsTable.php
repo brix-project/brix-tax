@@ -8,6 +8,25 @@ use Brix\Tax\Tables\Bookings\BookingsTable;
 class PaymentsTable extends CSVEntityTable
 {
 
+    public function __construct(string $classString, ?string $filePath = null, private ?BookingsTable $otherBookings = null)
+    {
+        parent::__construct($classString, $filePath);
+    }
+
+    /** Summe beider Buchungstabellen in vorzeichenbehafteten Bank-Cent. */
+    public function assignedCents(BookingsTable $bookings, string $paymentId): int
+    {
+        return $bookings->paymentCents($paymentId) + ($this->otherBookings?->paymentCents($paymentId) ?? 0);
+    }
+
+    public function assignments(BookingsTable $bookings, string $paymentId): array
+    {
+        return [
+            ...$bookings->query(['paymentId' => $paymentId]),
+            ...($this->otherBookings?->query(['paymentId' => $paymentId]) ?? []),
+        ];
+    }
+
     /**
      * Verfügbare EUR-Zahlungen inklusive Teilzuordnungen und Rückzahlungen.
      * Legacy-Zuordnungen zu Eingangsrechnungen bleiben reserviert.
@@ -25,7 +44,12 @@ class PaymentsTable extends CSVEntityTable
                 continue;
             }
             $total = BookingsTable::cents($payment->amount);
-            $assigned = $bookings->paymentCents($payment->paymentId);
+            $assigned = $this->assignedCents($bookings, $payment->paymentId);
+            foreach ($this->assignments($bookings, $payment->paymentId) as $row) {
+                if ((BookingsTable::parseAmountCents($row->amount) > 0) !== ($total > 0)) {
+                    throw new \RuntimeException("Invalid booking direction for payment '{$payment->paymentId}'");
+                }
+            }
             if ($assigned < min(0, $total) || $assigned > max(0, $total)
                 || ($payment->invoiceFile !== '' && $assigned !== 0)) {
                 throw new \RuntimeException("Conflicting booking balance for payment '{$payment->paymentId}'");
