@@ -152,6 +152,106 @@ final class ReceivableBookingsManager
         ];
     }
 
+    /** Ergänzt validierte Bankbuchungen um einen Kleinbetragsvorschlag, ohne zu speichern. */
+    public function suggestPaymentDifference(string $invoiceNumber, array $rows): array
+    {
+        $meta = $this->document($invoiceNumber);
+        $bookings = $this->bookings();
+        $validated = $this->validatedRows($meta, $rows, false, $bookings, $this->payments());
+        $difference = $this->eligiblePaymentDifference($meta, $bookings, $validated);
+        if ($difference === 0) {
+            return $rows;
+        }
+        return [...$rows, [
+            'internalAccount' => BookingEntity::PAYMENT_DIFFERENCE,
+            'amount' => BookingsTable::formatAmount($difference),
+            'comment' => 'Geringfügige Minderzahlung; Verzicht auf Resteinforderung.',
+        ]];
+    }
+
+    private function eligiblePaymentDifference(T_TaxMeta $meta, BookingsTable $bookings, array $rows): int
+    {
+        $total = BookingsTable::cents($meta->invoiceTotal);
+        if ($meta->cancelledAt !== null || $meta->type !== 'invoice' || $total <= 0) {
+            return 0;
+        }
+
+        // Bestätigte und vorgeschlagene Bankzahlungen gemeinsam berücksichtigen.
+        $bank = 0;
+        $internal = 0;
+        foreach ([...$bookings->forInvoice((string) $meta->invoiceNumber), ...$rows] as $row) {
+            $amount = BookingsTable::parseAmountCents($row->amount);
+            if ($row->paymentId !== '') {
+                if ($amount < 0) {
+                    return 0;
+                }
+                $bank += $amount;
+            } elseif ($row->internalAccount === BookingEntity::PAYMENT_DIFFERENCE) {
+                $internal += $amount;
+            } else {
+                return 0;
+            }
+        }
+
+        $difference = $total - $bank;
+        // Ganzzahl-Cent: difference * 20 < total, ohne Multiplikationsüberlauf.
+        return $internal === 0 && $bank > 0 && $difference > 0
+            && $difference <= 1000 && $difference <= intdiv($total - 1, 20)
+            ? $difference : 0;
+    }
+
+    /** Rücknahme mit eigener negativer Buchung; Original und Exporthistorie bleiben erhalten. */
+    public function undoPaymentDifference(string $invoiceNumber, string $reason): void
+    {
+        $this->withLock(function () use ($invoiceNumber, $reason): void {
+            $meta = $this->document($invoiceNumber);
+            $bookings = $this->bookings();
+            $amount = 0;
+            foreach ($bookings->forInvoice($invoiceNumber) as $row) {
+                if ($row->internalAccount === BookingEntity::PAYMENT_DIFFERENCE) {
+                    $amount += BookingsTable::parseAmountCents($row->amount);
+                }
+            }
+            if ($meta->cancelledAt !== null || $amount <= 0 || trim($reason) === '') {
+                throw new \InvalidArgumentException("Cannot reverse payment difference for '$invoiceNumber': active difference and reason required");
+            }
+            $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
+            $bookings->addObject(new BookingEntity(
+                bookingId: $this->nextBookingId($usedIds, bin2hex(random_bytes(16))),
+                invoiceNumber: $invoiceNumber,
+                internalAccount: BookingEntity::PAYMENT_DIFFERENCE,
+                amount: BookingsTable::formatAmount(-$amount),
+                bookingDate: date('Y-m-d'),
+                origin: BookingEntity::MANUAL,
+                comment: 'Rücknahme: ' . trim($reason),
+            ));
+            $bookings->save();
+        });
+    }
+
+    /** @return list<array> Bestätigte Ausbuchungen und Rücknahmen im Buchungszeitraum. */
+    public function paymentDifferenceExport(string $from, string $to): array
+    {
+        $rows = [];
+        foreach ($this->bookings()->getData() as $row) {
+            if ($row->internalAccount === BookingEntity::PAYMENT_DIFFERENCE
+                && $row->bookingDate >= $from && $row->bookingDate <= $to) {
+                $rows[] = [
+                    'bookingId' => $row->bookingId,
+                    'invoiceNumber' => $row->invoiceNumber,
+                    'bookingDate' => $row->bookingDate,
+                    'internalAccount' => $row->internalAccount,
+                    'amount' => $row->amount,
+                    'comment' => $row->comment,
+                ];
+            }
+        }
+        usort($rows, static fn (array $a, array $b): int =>
+            [$a['bookingDate'], $a['invoiceNumber'], $a['bookingId']]
+                <=> [$b['bookingDate'], $b['invoiceNumber'], $b['bookingId']]);
+        return $rows;
+    }
+
     private function normalizedReference(string $value): string
     {
         return strtoupper(preg_replace('/[\s\-_.\/]/', '', $value));
@@ -367,7 +467,9 @@ final class ReceivableBookingsManager
                 $date = date('Y-m-d', $timestamp);
                 $available[$paymentId]['remainingCents'] -= $amount;
             } else {
-                if (!in_array($account, [BookingEntity::ROUNDING, BookingEntity::BAD_DEBT], true)) {
+                if (!in_array($account, [
+                    BookingEntity::ROUNDING, BookingEntity::BAD_DEBT, BookingEntity::PAYMENT_DIFFERENCE,
+                ], true)) {
                     throw new \InvalidArgumentException("Unknown internal account '$account'");
                 }
                 if ($account === BookingEntity::BAD_DEBT
@@ -389,6 +491,18 @@ final class ReceivableBookingsManager
                 origin: BookingEntity::MANUAL,
                 comment: $comment,
             );
+        }
+        // Ausbuchung muss exakt den verbleibenden Kleinbetrag abdecken.
+        $differenceRows = array_values(array_filter($result, static fn (BookingEntity $row): bool =>
+            $row->internalAccount === BookingEntity::PAYMENT_DIFFERENCE));
+        if ($differenceRows !== []) {
+            $bankRows = array_values(array_filter($result, static fn (BookingEntity $row): bool =>
+                $row->internalAccount !== BookingEntity::PAYMENT_DIFFERENCE));
+            $difference = $this->eligiblePaymentDifference($meta, $bookings, $bankRows);
+            if (count($differenceRows) !== 1 || $difference === 0
+                || BookingsTable::parseAmountCents($differenceRows[0]->amount) !== $difference) {
+                throw new \InvalidArgumentException("Invalid payment difference for '$number': exact remainder, less than 5% and at most EUR 10 required");
+            }
         }
         $after = $settled + $net;
         if ($result !== [] && ($after < min(0, $total) || $after > max(0, $total))) {

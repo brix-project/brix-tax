@@ -344,6 +344,98 @@ try {
     $manager->rebuildAutomatic();
     checkReceivable($manager->bookings()->paymentCents('P-CANCELLED') === 0, 'Cancelled invoice auto-booked');
 
+    // Kleinbetragsausbuchung: bereits gebuchte und neu vorgeschlagene Teilzahlungen.
+    $makeInvoice('X-DIFF', 1000.00, $today);
+    $makeInvoice('X-DIFF-5', 200.00, $today);
+    $makeInvoice('X-DIFF-OVER', 1000.00, $today);
+    $makeInvoice('X-DIFF-NONE', 1000.00, $today);
+    $makeInvoice('X-DIFF-NEW', 100.00, $today);
+    $makeInvoice('X-SMALL-AUTO', 200.00, $today);
+    $payments = $manager->payments();
+    foreach ([
+        ['P-DIFF', 990.00, 'Re X-DIFF'],
+        ['P-DIFF-5', 190.00, 'Re X-DIFF-5'],
+        ['P-DIFF-OVER', 989.99, 'Re X-DIFF-OVER'],
+        ['P-DIFF-NEW', 96.00, 'Abweichender Text'],
+        ['P-SMALL-AUTO', 190.01, 'Re X-SMALL-AUTO'],
+    ] as [$id, $amount, $reference]) {
+        $payments->addObject(new PaymentsEntity(
+            $id, 'BANK', $today, $amount, 'EUR', $amount, 'EUR', 'Musterfirma', 'DE123', $reference,
+        ));
+    }
+    $payments->save();
+    foreach ([
+        ['X-DIFF', 'P-DIFF', 990.00],
+        ['X-DIFF-5', 'P-DIFF-5', 190.00],
+        ['X-DIFF-OVER', 'P-DIFF-OVER', 989.99],
+    ] as [$number, $id, $amount]) {
+        $manager->commitManual($number, [['paymentId' => $id, 'amount' => $amount]]);
+    }
+    $manager->rebuildAutomatic();
+    $autoProposal = $manager->suggestPaymentDifference('X-SMALL-AUTO', []);
+    checkReceivable(count($autoProposal) === 1 && $autoProposal[0]['amount'] === '9.99',
+        'Automatic partial payment below 5% did not qualify');
+    $before = hash_file('sha256', $bookingsPath);
+    $proposal = $manager->suggestPaymentDifference('X-DIFF', []);
+    checkReceivable(count($proposal) === 1 && $proposal[0]['amount'] === '10.00'
+        && $proposal[0]['internalAccount'] === BookingEntity::PAYMENT_DIFFERENCE, 'EUR 10 boundary rejected');
+    checkReceivable($manager->suggestPaymentDifference('X-DIFF-5', []) === [], 'Exactly 5% accepted');
+    checkReceivable($manager->suggestPaymentDifference('X-DIFF-OVER', []) === [], 'EUR 10.01 accepted');
+    checkReceivable($manager->suggestPaymentDifference('X-DIFF-NONE', []) === [], 'Unpaid invoice written off');
+    expectInvalidReceivable(fn () => $manager->commitManual('X-DIFF-5', $proposal), 'Commit accepted 5%');
+    expectInvalidReceivable(fn () => $manager->commitManual('X-DIFF-OVER', $proposal), 'Commit accepted partial write-off');
+    expectInvalidReceivable(fn () => $manager->commitManual('X-DIFF-NONE', $proposal), 'Commit accepted unpaid invoice');
+    expectInvalidReceivable(fn () => $manager->commitManual('X-DIFF', [
+        [...$proposal[0], 'amount' => '9.99'],
+    ]), 'Commit accepted inexact difference');
+    $aiTools = new BookingToolSet($manager, 'X-DIFF');
+    expectInvalidReceivable(fn () => $aiTools->setBookingProposal(json_encode($proposal, JSON_THROW_ON_ERROR)),
+        'AI directly proposed payment difference');
+    checkReceivable(hash_file('sha256', $bookingsPath) === $before, 'Preview or rejected proposal wrote CSV');
+
+    $manager->commitManual('X-DIFF', $proposal);
+    $manager->commitManual('X-SMALL-AUTO', $autoProposal);
+    $balance = $manager->balance($manager->document('X-DIFF'), $manager->bookings());
+    checkReceivable($balance['bankCents'] === 99000 && $balance['internalCents'] === 1000
+        && $balance['remainingCents'] === 0, 'Difference mixed with bank or left open');
+    checkReceivable($manager->suggestPaymentDifference('X-DIFF', []) === [], 'Repeated write-off suggested');
+    expectInvalidReceivable(fn () => $manager->commitManual('X-DIFF', $proposal), 'Double write-off accepted');
+
+    $new = $manager->suggestPaymentDifference('X-DIFF-NEW', [
+        ['paymentId' => 'P-DIFF-NEW', 'amount' => 96.00],
+    ]);
+    checkReceivable(count($new) === 2 && $new[1]['amount'] === '4.00', 'New bank proposal not supplemented');
+    $manager->commitManual('X-DIFF-NEW', $new);
+    $manager->rebuildAutomatic();
+    $manager->rebuildAutomatic();
+    checkReceivable($manager->balance($manager->document('X-DIFF'), $manager->bookings())['remainingCents'] === 0,
+        'Confirmed difference lost on scan');
+
+    $autoBalance = $manager->balance($manager->document('X-SMALL-AUTO'), $manager->bookings());
+    checkReceivable($autoBalance['bankCents'] === 19001 && $autoBalance['internalCents'] === 999
+        && $autoBalance['remainingCents'] === 0, 'Automatic partial payment lost on rebuild');
+
+    // Nachzahlung bleibt zunächst verfügbar; Rücknahme erhält die Exporthistorie.
+    $payments = $manager->payments();
+    $payments->addObject(new PaymentsEntity(
+        'P-DIFF-LATE', 'BANK', $today, 10.00, 'EUR', 10.00, 'EUR', 'Musterfirma', 'DE123', 'Re X-DIFF',
+    ));
+    $payments->save();
+    $manager->rebuildAutomatic();
+    checkReceivable($manager->bookings()->paymentCents('P-DIFF-LATE') === 0, 'Late payment consumed before reversal');
+    $manager->undoPaymentDifference('X-DIFF', 'Nachzahlung');
+    expectInvalidReceivable(fn () => $manager->undoPaymentDifference('X-DIFF', 'Again'), 'Double reversal accepted');
+    $manager->commitManual('X-DIFF', [['paymentId' => 'P-DIFF-LATE', 'amount' => 10.00]]);
+    $balance = $manager->balance($manager->document('X-DIFF'), $manager->bookings());
+    checkReceivable($balance['bankCents'] === 100000 && $balance['internalCents'] === 0
+        && $balance['remainingCents'] === 0, 'Late payment not fully settled');
+    $differences = $manager->paymentDifferenceExport($today, $today);
+    checkReceivable(count($differences) === 4 && $manager->paymentDifferenceExport('1900-01-01', '1900-12-31') === [],
+        'Difference export period or reversal missing');
+    $amounts = array_column($differences, 'amount');
+    sort($amounts, SORT_STRING);
+    checkReceivable($amounts === ['-10.00', '10.00', '4.00', '9.99'], 'Incorrect exported signed differences');
+
     echo "ReceivableBookingsTest OK\n";
 } finally {
     $iterator = new RecursiveIteratorIterator(

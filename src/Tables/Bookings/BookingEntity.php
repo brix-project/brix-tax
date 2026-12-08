@@ -10,6 +10,7 @@ final class BookingEntity
     public const MANUAL = 'manual';
     public const ROUNDING = 'ROUNDING';
     public const BAD_DEBT = 'BAD_DEBT';
+    public const PAYMENT_DIFFERENCE = 'PAYMENT_DIFFERENCE';
 
     public function __construct(
         /**
@@ -36,7 +37,8 @@ final class BookingEntity
         /**
          * Internal settlement account instead of a bank payment:
          * ROUNDING for rounding differences, BAD_DEBT for a write-off
-         * of a positive receivable (requires explicit operator instruction).
+         * of a positive receivable (requires explicit operator instruction),
+         * PAYMENT_DIFFERENCE for confirmed small underpayments or their reversal.
          * Only for manual bookings; empty for bank payment assignments.
          */
         public string $internalAccount = '',
