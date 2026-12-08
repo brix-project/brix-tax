@@ -287,12 +287,17 @@ class Tax extends AbstractBrixCommand
         Out::Table($rows);
     }
 
-    /** Exportiert ausschließlich offene Ausgangsrechnungen aller Jahre. */
+    /** Exportiert offene Ausgangsrechnungen des laufenden und vorherigen Kalenderjahres. */
     public function export_open_invoices(): void
     {
         $this->assertUpgraded();
         $manager = new InboundPaymentsManager($this->scanDir, $this->receivables());
-        $rows = $manager->getOpenInvoices();
+        $year = (int) date('Y');
+        $previousYear = $year - 1;
+        $rows = array_values(array_filter($manager->getOpenInvoices(), static function (array $row) use ($year, $previousYear): bool {
+            $date = strtotime((string) $row['Invoice Date']);
+            return $date !== false && in_array((int) date('Y', $date), [$previousYear, $year], true);
+        }));
         $exportDir = $this->brixEnv->rootDir
             ->withRelativePath($this->config->export_dir)->assertDirectory(true);
         $file = $exportDir->withFileName('open_invoices.csv');
@@ -300,7 +305,7 @@ class Tax extends AbstractBrixCommand
             'Invoice Id', 'Recipient', 'Invoice Date', 'Due Date', 'Invoice Amount',
             'Amount Paid', 'Internal Amount', 'Amount Settled', 'Open', 'Days Overdue',
         ]);
-        Out::TextSuccess(sprintf('Exported %d open invoices to %s', count($rows), $file));
+        Out::TextSuccess(sprintf('%d offene Rechnungen exportiert (Jahre %d - %d): %s', count($rows), $previousYear, $year, $file));
     }
 
     public function payment_list(string $direction = 'outbound', ?string $year = null, string $onlyOpen = ''): void
