@@ -132,5 +132,11 @@ class T_TaxMeta
      */
     public string $description;
 
+    /** Operator-maintained cancellation date (YYYY-MM-DD), never extracted from the document. */
+    public ?string $cancelledAt = null;
+
+    /** Operator-maintained reason for the full cancellation. */
+    public ?string $cancellationReason = null;
+
     public string $file;
 }

@@ -47,6 +47,64 @@ final class ReceivableBookingsManager
             ?? throw new \InvalidArgumentException("EUR outbound invoice '$invoiceNumber' not found");
     }
 
+    /** Vorschau ohne Schreibzugriff; cancel() prüft unter Lock erneut. */
+    public function previewCancellation(string $invoiceNumber, string $reason): T_TaxMeta
+    {
+        $meta = $this->document($invoiceNumber);
+        $this->assertCancellable($meta, $reason, $this->bookings());
+        return $meta;
+    }
+
+    /** Vollständiges Storno einer ungebuchten positiven EUR-Ausgangsrechnung. */
+    public function cancel(string $invoiceNumber, string $reason): void
+    {
+        $this->withLock(function () use ($invoiceNumber, $reason): void {
+            $meta = $this->previewCancellation($invoiceNumber, $reason);
+            $path = (string) $this->documentsDir->withRelativePath($meta->file . '.tax.yml');
+            $data = phore_file($path)->get_yaml();
+            if (($data['invoiceNumber'] ?? null) !== $meta->invoiceNumber) {
+                throw new \RuntimeException("Cannot cancel invoice '$invoiceNumber': metadata mismatch in '$path'");
+            }
+            $data['cancelledAt'] = date('Y-m-d');
+            $data['cancellationReason'] = trim($reason);
+
+            // Original-Metadaten beibehalten; erst die vollständig geschriebene YAML ersetzen.
+            $temporary = tempnam(dirname($path), '.storno-');
+            if ($temporary === false) {
+                throw new \RuntimeException("Cannot create cancellation temporary file for '$path'");
+            }
+            try {
+                phore_file($temporary)->set_yaml($data);
+                if (!chmod($temporary, fileperms($path) & 0777) || !rename($temporary, $path)) {
+                    throw new \RuntimeException("Cannot save cancellation of '$invoiceNumber' to '$path'");
+                }
+            } finally {
+                if (is_file($temporary)) {
+                    unlink($temporary);
+                }
+            }
+        });
+    }
+
+    private function assertCancellable(T_TaxMeta $meta, string $reason, BookingsTable $bookings): void
+    {
+        $number = $meta->invoiceNumber;
+        if ($meta->cancelledAt !== null) {
+            throw new \InvalidArgumentException("Invoice '$number' is already cancelled");
+        }
+        if ($meta->invoiceTotal <= 0 || strtolower((string) $meta->type) !== 'invoice') {
+            throw new \InvalidArgumentException("Cannot cancel '$number': positive invoice required");
+        }
+        $invoiceDate = \DateTimeImmutable::createFromFormat('!Y-m-d', (string) $meta->invoiceDate);
+        if ($invoiceDate === false || $invoiceDate->format('Y-m-d') !== $meta->invoiceDate
+            || $meta->invoiceDate > date('Y-m-d') || trim($reason) === '') {
+            throw new \InvalidArgumentException("Cannot cancel '$number': valid date and reason required");
+        }
+        if ($bookings->forInvoice((string) $number) !== []) {
+            throw new \InvalidArgumentException("Cannot cancel '$number': existing bookings must be resolved first");
+        }
+    }
+
     public function bookings(): BookingsTable
     {
         return new BookingsTable($this->bookingsPath);
@@ -75,8 +133,9 @@ final class ReceivableBookingsManager
             }
         }
         $settled = $bank + $internal;
-        $remaining = $total - $settled;
+        $remaining = $meta->cancelledAt === null ? $total - $settled : 0;
         $status = match (true) {
+            $meta->cancelledAt !== null => 'cancelled',
             $remaining === 0 => 'settled',
             ($total > 0 && $remaining < 0) || ($total < 0 && $remaining > 0) => 'overpaid',
             $settled === 0 => 'unpaid',
@@ -174,6 +233,10 @@ final class ReceivableBookingsManager
                             $referenceOwners[$offset] = $number;
                         }
                     }
+                    // Zahlungen mit Stornoreferenz bleiben zur manuellen Klärung verfügbar.
+                    if ($meta->cancelledAt !== null) {
+                        continue 2;
+                    }
                     // Nur offene Rechnungen passender Zahlungsrichtung automatisch buchen.
                     $open = BookingsTable::cents($meta->invoiceTotal) - $bookings->invoiceCents($number);
                     if (($remaining > 0 && $open > 0 && $meta->invoiceTotal > 0)
@@ -259,6 +322,9 @@ final class ReceivableBookingsManager
         BookingsTable $bookings,
         PaymentsTable $payments,
     ): array {
+        if ($meta->cancelledAt !== null) {
+            throw new \InvalidArgumentException("Cannot book cancelled invoice '{$meta->invoiceNumber}'");
+        }
         if (!array_is_list($rows)) {
             throw new \InvalidArgumentException('Booking proposal must be a list of rows');
         }

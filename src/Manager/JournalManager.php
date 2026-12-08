@@ -21,7 +21,7 @@ class JournalManager
      */
     public array $journal = [];
 
-    public function addEntry(T_TaxMeta $meta) {
+    public function addEntry(T_TaxMeta $meta, ?string $from = null, ?string $till = null) {
 
         $j = new T_TaxJournal();
 
@@ -50,7 +50,25 @@ class JournalManager
         $j->classification = $meta->classification;
         $j->file = $meta->file;
 
-        $this->journal[] = $j;
+        if (($from === null || $j->date >= $from) && ($till === null || $j->date <= $till)) {
+            $this->journal[] = $j;
+        }
+
+        // Storno ist eine negative Buchung auf derselben Seite, nicht eine Zahlung.
+        if ($meta->cancelledAt !== null
+            && ($from === null || $meta->cancelledAt >= $from)
+            && ($till === null || $meta->cancelledAt <= $till)) {
+            $reversal = clone $j;
+            $reversal->date = $meta->cancelledAt;
+            $reversal->invoiceNumber = 'STORNO-' . $j->invoiceNumber;
+            $reversal->description = 'Storno ' . $j->invoiceNumber . ': ' . $meta->cancellationReason;
+            foreach (['net_amount_credit', 'vat_credit', 'net_amount_debit', 'vat_debit'] as $field) {
+                if ($reversal->$field !== null) {
+                    $reversal->$field = -$reversal->$field;
+                }
+            }
+            $this->journal[] = $reversal;
+        }
     }
 
 

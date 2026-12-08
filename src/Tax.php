@@ -216,6 +216,14 @@ class Tax extends AbstractBrixCommand
         (new BookingConsole($this->receivables()))->run($invoiceNumber);
     }
 
+    /** Storno einer unbezahlten EUR-Ausgangsrechnung mit Pflichtgrund. */
+    public function cancel(string $invoiceNumber, string $reason): void
+    {
+        $this->assertUpgraded();
+        $this->receivables()->cancel($invoiceNumber, $reason);
+        Out::TextSuccess("Rechnung $invoiceNumber storniert.");
+    }
+
     public function unassigned_payments(): void
     {
         $this->assertUpgraded();
