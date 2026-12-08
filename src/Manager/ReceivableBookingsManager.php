@@ -66,12 +66,12 @@ final class ReceivableBookingsManager
         $lastDate = '';
         foreach ($bookings->forInvoice((string) $meta->invoiceNumber) as $row) {
             if ($row->paymentId !== '') {
-                $bank += $row->amountCents;
+                $bank += BookingsTable::parseAmountCents($row->amount);
                 if ($lastDate === '' || strtotime($row->bookingDate) > strtotime($lastDate)) {
                     $lastDate = $row->bookingDate;
                 }
             } else {
-                $internal += $row->amountCents;
+                $internal += BookingsTable::parseAmountCents($row->amount);
             }
         }
         $settled = $bank + $internal;
@@ -184,7 +184,7 @@ final class ReceivableBookingsManager
                         bookingId: $this->nextBookingId($usedIds, $number . "\0" . $payment->paymentId),
                         invoiceNumber: (string) $number,
                         paymentId: $payment->paymentId,
-                        amountCents: $amount,
+                        amount: BookingsTable::formatAmount($amount),
                         bookingDate: date('Y-m-d', $date),
                         origin: BookingEntity::AUTOMATIC,
                     ));
@@ -262,14 +262,16 @@ final class ReceivableBookingsManager
         $usedIds = array_fill_keys(array_column($bookings->getData(), 'bookingId'), true);
         $net = 0;
         foreach ($rows as $row) {
-            if (!is_array($row) || !is_int($row['amountCents'] ?? null)
-                || $row['amountCents'] === 0) {
-                throw new \InvalidArgumentException('Each booking requires a nonzero integer amountCents');
+            if (!is_array($row)) {
+                throw new \InvalidArgumentException('Each booking requires an amount in EUR');
+            }
+            $amount = BookingsTable::parseAmountCents($row['amount'] ?? null);
+            if ($amount === 0) {
+                throw new \InvalidArgumentException('Each booking requires a nonzero amount in EUR');
             }
             $paymentId = $row['paymentId'] ?? '';
             $account = $row['internalAccount'] ?? '';
             $comment = $row['comment'] ?? '';
-            $amount = $row['amountCents'];
             if (!is_string($paymentId) || !is_string($account) || !is_string($comment)
                 || ($paymentId === '') === ($account === '')) {
                 throw new \InvalidArgumentException('Exactly one paymentId or internalAccount is required');
@@ -305,7 +307,7 @@ final class ReceivableBookingsManager
                 invoiceNumber: $number,
                 paymentId: $paymentId,
                 internalAccount: $account,
-                amountCents: $amount,
+                amount: BookingsTable::formatAmount($amount),
                 bookingDate: $date,
                 origin: BookingEntity::MANUAL,
                 comment: $comment,
@@ -336,7 +338,7 @@ final class ReceivableBookingsManager
             }
             $payment = $paymentById[$row->paymentId] ?? null;
             if ($payment === null || $payment->currency !== 'EUR'
-                || ($row->amountCents > 0) !== ($payment->amount > 0)) {
+                || (BookingsTable::parseAmountCents($row->amount) > 0) !== ($payment->amount > 0)) {
                 throw new \RuntimeException("Booking '{$row->bookingId}' refers to an invalid payment '{$row->paymentId}'");
             }
         }

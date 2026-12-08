@@ -111,7 +111,7 @@ Zahlungsreste gegen den aktuellen Stand erneut geprüft.
 | invoiceNumber | Rechnungsnummer der Ausgangsrechnung |
 | paymentId | ID einer Banktransaktion; leer bei internem Konto |
 | internalAccount | `ROUNDING` oder `BAD_DEBT`; leer bei Banktransaktion |
-| amountCents | Vorzeichenbehafteter Integerbetrag in EUR-Cent |
+| amount | Vorzeichenbehafteter EUR-Betrag mit zwei Nachkommastellen (z. B. `39.98`) |
 | bookingDate | Zahlungsdatum bzw. Datum der internen Buchung |
 | origin | `automatic` oder `manual` |
 | comment | Begründung; bei internen Buchungen Pflicht |
@@ -120,10 +120,10 @@ Beispiel: Rechnung X-12345 über 100 EUR, Bankzahlungen über 60 EUR und
 39,98 EUR, Differenzbuchung über 2 Cent:
 
 ```csv
-bookingId,invoiceNumber,paymentId,internalAccount,amountCents,bookingDate,origin,comment
-B4J9K2,X-12345,P-ABCDE-2026,,6000,2026-07-01,manual,
-F7C3W8,X-12345,P-FGHIJ-2026,,3998,2026-07-05,manual,
-R2A6Q5,X-12345,,ROUNDING,2,2026-07-05,manual,Rundungsdifferenz
+bookingId,invoiceNumber,paymentId,internalAccount,amount,bookingDate,origin,comment
+B4J9K2,X-12345,P-ABCDE-2026,,60.00,2026-07-01,manual,
+F7C3W8,X-12345,P-FGHIJ-2026,,39.98,2026-07-05,manual,
+R2A6Q5,X-12345,,ROUNDING,0.02,2026-07-05,manual,Rundungsdifferenz
 ```
 
 Mehrere Zeilen können dieselbe Rechnung oder dieselbe Zahlung referenzieren.

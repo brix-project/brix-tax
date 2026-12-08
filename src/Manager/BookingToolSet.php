@@ -23,12 +23,12 @@ final class BookingToolSet implements AiToolSet
         $this->tools = [
             new CallbackTool(
                 [$this, 'getDocument'], 'get_document',
-                'Return current invoice details and signed amounts in EUR cents.',
+                'Return current invoice details and signed amounts in EUR (decimal point, two fractional digits).',
             ),
             new CallbackTool(
                 [$this, 'searchPayments'], 'search_payments',
                 'Search EUR bank transactions by ISO date range, PCRE expressions, exact amount and available balance. '
-                . 'Use empty dates, patternsJson="[]", amountCents=0 for no corresponding filter. '
+                . 'Use empty dates, patternsJson="[]", amount=0 for no corresponding filter. '
                 . 'matchAll selects AND vs OR. openOnly includes partially assigned payments. '
                 . 'Use offset=0 initially and follow nextOffset.',
             ),
@@ -47,8 +47,8 @@ final class BookingToolSet implements AiToolSet
             new CallbackTool(
                 [$this, 'setBookingProposal'], 'set_booking_proposal',
                 'Replace the entire unsaved proposal with a JSON array of objects. '
-                . 'Each row has paymentId or internalAccount (other field empty), amountCents '
-                . '(signed integer EUR cents), and comment (required for internal accounts). '
+                . 'Each row has paymentId or internalAccount (other field empty), amount '
+                . '(signed EUR decimal, at most two fractional digits), and comment (required for internal accounts). '
                 . 'Use [] if no reliable match. This tool NEVER commits or changes files.',
             ),
         ];
@@ -78,13 +78,22 @@ final class BookingToolSet implements AiToolSet
     public function getDocument(): string
     {
         $meta = $this->manager->document($this->invoiceNumber);
+        $balance = $this->manager->balance($meta, $this->manager->bookings());
         return $this->json([
             'invoiceNumber' => $meta->invoiceNumber,
             'customerNumber' => $meta->customerNumber,
             'recipient' => $meta->recipientName,
             'invoiceDate' => $meta->invoiceDate,
             'dueDate' => $meta->invoiceDueDate,
-            'balance' => $this->manager->balance($meta, $this->manager->bookings()),
+            'balance' => [
+                'total' => BookingsTable::formatAmount($balance['totalCents']),
+                'bank' => BookingsTable::formatAmount($balance['bankCents']),
+                'internal' => BookingsTable::formatAmount($balance['internalCents']),
+                'settled' => BookingsTable::formatAmount($balance['settledCents']),
+                'remaining' => BookingsTable::formatAmount($balance['remainingCents']),
+                'lastPaymentDate' => $balance['lastPaymentDate'],
+                'status' => $balance['status'],
+            ],
         ]);
     }
 
@@ -109,7 +118,7 @@ final class BookingToolSet implements AiToolSet
      * @param string $patternsJson JSON array of PHP PCRE expressions with delimiters.
      * @param bool $matchAll Require all expressions instead of any expression.
      * @param bool $openOnly Only transactions with unassigned amounts.
-     * @param int $amountCents Exact original amount in cents; zero disables filter.
+     * @param float $amount Exact original amount in EUR; zero disables filter.
      * @param int $offset Zero-based result offset.
      */
     public function searchPayments(
@@ -118,9 +127,10 @@ final class BookingToolSet implements AiToolSet
         string $patternsJson,
         bool $matchAll,
         bool $openOnly,
-        int $amountCents,
+        float $amount,
         int $offset,
     ): string {
+        $amountCents = BookingsTable::parseAmountCents($amount);
         $patterns = json_decode($patternsJson, true, flags: JSON_THROW_ON_ERROR);
         if (!is_array($patterns) || !array_is_list($patterns) || count($patterns) > 20) {
             throw new \InvalidArgumentException('patternsJson must be an array of up to 20 PCRE expressions');
@@ -218,9 +228,9 @@ final class BookingToolSet implements AiToolSet
             'date' => $payment->date,
             'partner' => $payment->partnerName,
             'references' => $payment->references,
-            'amountCents' => $total,
-            'assignedCents' => $assigned,
-            'remainingCents' => $total - $assigned,
+            'amount' => BookingsTable::formatAmount($total),
+            'assigned' => BookingsTable::formatAmount($assigned),
+            'remaining' => BookingsTable::formatAmount($total - $assigned),
             'legacyAssigned' => $payment->invoiceFile !== '',
         ];
     }

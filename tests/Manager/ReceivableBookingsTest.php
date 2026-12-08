@@ -159,7 +159,7 @@ try {
 
     // Auch eine bereits ausgeglichene Rechnung darf keinen zweiten Treffer verdecken.
     $manager->commitManual('AX-4300', [[
-        'internalAccount' => 'BAD_DEBT', 'amountCents' => 10000, 'comment' => 'Test: ausgeglichene Rechnung',
+        'internalAccount' => 'BAD_DEBT', 'amount' => 100.00, 'comment' => 'Test: ausgeglichene Rechnung',
     ]], true);
 
     // Teilzahlungen, eindeutige Sammelzahlung, Überzahlung und Legacy-Neuaufbau.
@@ -187,27 +187,27 @@ try {
     }
 
     // Vorschau und Bestätigung: kein Schreibzugriff bei Preview.
-    $manual = [['paymentId' => 'P-MANUAL', 'amountCents' => 3000]];
+    $manual = [['paymentId' => 'P-MANUAL', 'amount' => 30.00]];
     $before = hash_file('sha256', $bookingsPath);
     $manager->validateManualProposal('X-1004', $manual);
     checkReceivable(hash_file('sha256', $bookingsPath) === $before, 'Preview modified CSV');
     expectInvalidReceivable(
-        fn () => $manager->commitManual('X-1004', [['paymentId' => 'P-MANUAL', 'amountCents' => 3001]]),
+        fn () => $manager->commitManual('X-1004', [['paymentId' => 'P-MANUAL', 'amount' => 30.01]]),
         'Overallocated payment accepted',
     );
     checkReceivable(hash_file('sha256', $bookingsPath) === $before, 'Rejected proposal modified CSV');
     checkReceivable($manager->commitManual('X-1004', $manual) === 1, 'Manual booking failed');
     $manager->commitManual('X-1000', [[
-        'internalAccount' => 'ROUNDING', 'amountCents' => 2, 'comment' => 'Cent-Differenz',
+        'internalAccount' => 'ROUNDING', 'amount' => 0.02, 'comment' => 'Cent-Differenz',
     ]]);
     $badDebt = [[
-        'internalAccount' => 'BAD_DEBT', 'amountCents' => 2000, 'comment' => 'Uneinbringlich',
+        'internalAccount' => 'BAD_DEBT', 'amount' => 20.00, 'comment' => 'Uneinbringlich',
     ]];
     expectInvalidReceivable(fn () => $manager->commitManual('X-1004', $badDebt), 'Unauthorized BAD_DEBT');
     checkReceivable($manager->commitManual('X-1004', $badDebt, true) === 1, 'Explicit BAD_DEBT rejected');
 
     // Rückzahlung öffnet die Forderung wieder. Rebuild erhält manuelle Buchungen.
-    $manager->commitManual('X-1004', [['paymentId' => 'P-REFUND', 'amountCents' => -1000]]);
+    $manager->commitManual('X-1004', [['paymentId' => 'P-REFUND', 'amount' => -10.00]]);
     $manager->rebuildAutomatic();
     $after = hash_file('sha256', $bookingsPath);
     $manager->rebuildAutomatic();
@@ -234,20 +234,20 @@ try {
     $search = json_decode($tools->searchPayments(
         '2026-01-01', '2026-01-31', '["/Musterfirma/i","/X-1003/i"]', true, true, 0, 0,
     ), true, flags: JSON_THROW_ON_ERROR);
-    checkReceivable($search['totalMatches'] === 1 && $search['matches'][0]['remainingCents'] === 500, 'Open regex search');
+    checkReceivable($search['totalMatches'] === 1 && $search['matches'][0]['remaining'] === '5.00', 'Open regex search');
     $search = json_decode($tools->searchPayments(
         '', '', '["/X-1003/i","/X-10001/i"]', false, true, 0, 0,
     ), true, flags: JSON_THROW_ON_ERROR);
     checkReceivable($search['totalMatches'] === 2, 'OR regex search');
     $tools->beginTurn(false);
     expectInvalidReceivable(
-        fn () => $tools->setBookingProposal('[{"internalAccount":"BAD_DEBT","amountCents":1000,"comment":"Test"}]'),
+        fn () => $tools->setBookingProposal('[{"internalAccount":"BAD_DEBT","amount":10.00,"comment":"Test"}]'),
         'AI tool allowed BAD_DEBT without authorization',
     );
     checkReceivable($tools->proposal() === [], 'Rejected AI proposal remained active');
     $tools->beginTurn(true);
     $before = hash_file('sha256', $bookingsPath);
-    $tools->setBookingProposal('[{"internalAccount":"BAD_DEBT","amountCents":1000,"comment":"Test"}]');
+    $tools->setBookingProposal('[{"internalAccount":"BAD_DEBT","amount":10.00,"comment":"Test"}]');
     checkReceivable(hash_file('sha256', $bookingsPath) === $before, 'AI tool wrote CSV');
 
     checkReceivable(hash_file('sha256', $paymentsPath) === $paymentHash, 'Booking modified raw payments');

@@ -42,7 +42,8 @@ final class BookingEntity
         public string $internalAccount = '',
 
         /**
-         * Signed, nonzero assigned amount in EUR cents, not the full invoice
+         * Signed, nonzero assigned amount in EUR, stored as a decimal string
+         * with two fractional digits and a decimal point (e.g. "39.98"). Not the full invoice
          * or payment amount. Positive for incoming payments, negative for
          * outgoing payments (e.g. a refund on a credit note).
          * For internal bookings, positive reduces a positive outstanding
@@ -50,7 +51,7 @@ final class BookingEntity
          * A positive booking increases the settled amount, a negative booking
          * decreases it. Outstanding balance = invoice total minus all bookings.
          */
-        public int $amountCents = 0,
+        public string $amount = '0.00',
 
         /**
          * Booking date (YYYY-MM-DD): the bank payment date for assignments,
